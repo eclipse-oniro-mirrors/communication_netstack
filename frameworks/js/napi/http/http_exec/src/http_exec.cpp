@@ -1330,12 +1330,16 @@ bool HttpExec::HandleInitialRequestPostProcessing(
     if (context->IsUsingCache() && proxy.ReadResponseFromCache(context)) {
         auto handleCacheCheckedPostProcessing [[maybe_unused]] = std::bind(
             [](RequestContext *ctx) {
+                EmitResponseMetadataFromRawHeader(
+                    ctx, ctx->response.GetResponseCode(), ctx->response.GetRawHeader());
                 EnqueueCallback(ctx);
                 return true;
             },
             context);
         auto blockCacheCheckedPostProcessing [[maybe_unused]] = std::bind(
             [](RequestContext *ctx) {
+                EmitResponseMetadataFromRawHeader(
+                    ctx, ctx->response.GetResponseCode(), ctx->response.GetRawHeader());
                 EnqueueCallback(ctx);
                 return false;
             },
@@ -1399,6 +1403,11 @@ void HttpExec::ProcessResponseHeadersAndEmitEvents(RequestContext *context)
             context->GetSharedManager()->EmitByUvWithoutCheckShared(
                 ON_HEADERS_RECEIVE, headersMap, ResponseHeaderCallback);
         }
+    }
+
+    uint32_t responseCode = context->response.GetResponseCode();
+    if (IsAppVisibleResponseCode(responseCode) && !context->response.GetRawHeader().empty()) {
+        EmitResponseMetadataFromRawHeader(context, responseCode, context->response.GetRawHeader());
     }
     context->StopAndCacheNapiPerformanceTiming(HttpConstant::RESPONSE_HEADER_TIMING);
 }
@@ -3312,6 +3321,15 @@ static void MakeHeaderWithSetCookieArray(napi_env env, napi_value header, std::m
     }
 }
 
+static void MakeHeaderStringMap(napi_env env, napi_value header, std::map<std::string, std::string> *headerMap)
+{
+    for (const auto &it : *headerMap) {
+        if (!it.first.empty() && !it.second.empty()) {
+            NapiUtils::SetStringPropertyUtf8(env, header, it.first, it.second);
+        }
+    }
+}
+
 void HttpExec::ResponseHeaderCallback(uv_work_t *work, int status)
 {
     (void)status;
@@ -3361,6 +3379,136 @@ std::map<std::string, std::string> HttpExec::MakeHeaderWithSetCookie(RequestCont
     return tempMap;
 }
 
+std::map<std::string, std::string> HttpExec::MakeMetadataHeaderWithSetCookie(const HttpResponse &response)
+{
+    std::map<std::string, std::string> tempMap = response.GetHeader();
+    std::string setCookies;
+    size_t loop = 0;
+    for (const auto &setCookie : response.GetsetCookie()) {
+        setCookies += setCookie;
+        if (loop + 1 < response.GetsetCookie().size()) {
+            setCookies += HttpConstant::RESPONSE_KEY_SET_COOKIE_SEPARATOR;
+        }
+        ++loop;
+    }
+    tempMap[HttpConstant::RESPONSE_KEY_SET_COOKIE] = setCookies;
+    return tempMap;
+}
+
+bool HttpExec::IsAppVisibleResponseCode(long responseCode)
+{
+    return responseCode >= 100 && responseCode <= 999;
+}
+
+bool HttpExec::IsStatusLineBlock(const std::string &headerBlock)
+{
+    return headerBlock.size() >= 8 && headerBlock.compare(0, 5, "HTTP/") == 0 &&
+        headerBlock[5] >= '0' && headerBlock[5] <= '9';
+}
+
+std::string HttpExec::GetCurrentResponseHeaderBlock(const std::string &rawHeader)
+{
+    const std::string &separator = HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR;
+    if (rawHeader.size() < separator.size() || !CommonUtils::EndsWith(rawHeader, separator)) {
+        return {};
+    }
+    size_t end = rawHeader.size() - separator.size();
+    size_t prev = rawHeader.rfind(separator, end > 0 ? end - 1 : 0);
+    size_t start = (prev == std::string::npos) ? 0 : prev + separator.size();
+    if (end < start) {
+        return {};
+    }
+    return rawHeader.substr(start, end - start + separator.size());
+}
+
+std::string HttpExec::GetLastMetadataResponseHeaderBlock(const std::string &rawHeader)
+{
+    const std::string &separator = HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR;
+    std::string lastBlock;
+    size_t start = 0;
+    while (start < rawHeader.size()) {
+        size_t end = rawHeader.find(separator, start);
+        if (end == std::string::npos) {
+            return IsStatusLineBlock(rawHeader.substr(start)) ? std::string{} : lastBlock;
+        }
+        std::string block = rawHeader.substr(start, end - start + separator.size());
+        if (IsStatusLineBlock(block)) {
+            lastBlock = std::move(block);
+        }
+        start = end + separator.size();
+    }
+    return lastBlock;
+}
+
+void HttpExec::EmitResponseMetadata(RequestContext *context, uint32_t responseCode,
+                                    std::map<std::string, std::string> &&headerMap)
+{
+    if (context == nullptr || context->GetSharedManager() == nullptr) {
+        return;
+    }
+    auto manager = context->GetSharedManager();
+    if (!manager->HasEventListener(ON_METADATA_RECEIVE)) {
+        return;
+    }
+    auto headerPtr = std::make_shared<std::map<std::string, std::string>>(std::move(headerMap));
+    napi_env env = context->GetEnv();
+    uint64_t moduleId = context->GetModuleId();
+    NapiUtils::CreateUvQueueWorkByModuleId(env, [env, manager, headerPtr, responseCode]() {
+        if (!manager || manager->IsEventDestroy()) {
+            return;
+        }
+        napi_value metadata = NapiUtils::CreateObject(env);
+        if (NapiUtils::GetValueType(env, metadata) != napi_object) {
+            return;
+        }
+        NapiUtils::SetUint32Property(env, metadata, HttpConstant::RESPONSE_KEY_RESPONSE_CODE, responseCode);
+        napi_value header = NapiUtils::CreateObject(env);
+        if (NapiUtils::GetValueType(env, header) == napi_object) {
+            MakeHeaderStringMap(env, header, headerPtr.get());
+            NapiUtils::SetNamedProperty(env, metadata, HttpConstant::RESPONSE_KEY_HEADER, header);
+        }
+        std::pair<napi_value, napi_value> arg = {NapiUtils::GetUndefined(env), metadata};
+        manager->Emit(ON_METADATA_RECEIVE, arg);
+    }, moduleId);
+}
+
+void HttpExec::EmitResponseMetadataFromRawHeader(RequestContext *context, uint32_t responseCode,
+                                                 const std::string &rawHeader)
+{
+    if (context == nullptr || context->GetSharedManager() == nullptr ||
+        !IsAppVisibleResponseCode(responseCode) ||
+        !context->GetSharedManager()->HasEventListener(ON_METADATA_RECEIVE) || rawHeader.empty()) {
+        return;
+    }
+    std::string currentBlock = GetLastMetadataResponseHeaderBlock(rawHeader);
+    if (currentBlock.empty()) {
+        return;
+    }
+    HttpResponse metadataResponse;
+    metadataResponse.SetRawHeader(currentBlock);
+    metadataResponse.ParseHeaders();
+    EmitResponseMetadata(context, responseCode, MakeMetadataHeaderWithSetCookie(metadataResponse));
+}
+
+void HttpExec::EmitResponseMetadataFromCurl(RequestContext *context)
+{
+    if (context == nullptr || context->GetSharedManager() == nullptr ||
+        !context->GetSharedManager()->HasEventListener(ON_METADATA_RECEIVE)) {
+        return;
+    }
+    long responseCode = 0;
+    CURL *curl = context->GetCurlHandle();
+    if (curl == nullptr || curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &responseCode) != CURLE_OK ||
+        !IsAppVisibleResponseCode(responseCode)) {
+        return;
+    }
+    std::string currentBlock = GetCurrentResponseHeaderBlock(context->response.GetRawHeader());
+    if (!IsStatusLineBlock(currentBlock)) {
+        return;
+    }
+    EmitResponseMetadataFromRawHeader(context, static_cast<uint32_t>(responseCode), currentBlock);
+}
+
 size_t HttpExec::OnWritingMemoryHeader(const void *data, size_t size, size_t memBytes, void *userData)
 {
     auto context = static_cast<RequestContext *>(userData);
@@ -3384,6 +3532,8 @@ size_t HttpExec::OnWritingMemoryHeader(const void *data, size_t size, size_t mem
         sharedManager->EmitByUvWithoutCheckShared(ON_HEADER_RECEIVE, headerMap, ResponseHeaderCallback);
         auto headersMap = new std::map<std::string, std::string>(MakeHeaderWithSetCookie(context));
         sharedManager->EmitByUvWithoutCheckShared(ON_HEADERS_RECEIVE, headersMap, ResponseHeaderCallback);
+
+        EmitResponseMetadataFromCurl(context);
     }
     context->StopAndCacheNapiPerformanceTiming(HttpConstant::RESPONSE_HEADER_TIMING);
     return size * memBytes;

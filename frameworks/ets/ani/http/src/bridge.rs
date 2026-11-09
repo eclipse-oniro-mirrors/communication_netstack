@@ -460,6 +460,13 @@ pub struct HttpResponse {
     pub connection_extra_info: Option<ConnectionExtraInfo>,
 }
 
+#[ani_rs::ani(path = "@ohos.net.http.http.HttpResponseMetadataInner", output = "only")]
+#[derive(Clone)]
+pub struct HttpResponseMetadata {
+    pub response_code: ResponseCodeOutput,
+    pub header: HashMap<String, String>,
+}
+
 impl HttpResponse {
     pub fn new(
         result: GlobalRef<AniRef<'static>>,

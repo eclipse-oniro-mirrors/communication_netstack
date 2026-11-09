@@ -190,6 +190,8 @@ public:
 
     static std::map<std::string, std::string> MakeHeaderWithSetCookie(RequestContext *context);
 
+    static std::map<std::string, std::string> MakeMetadataHeaderWithSetCookie(const HttpResponse &response);
+
     static void ResponseHeaderCallback(uv_work_t *work, int status);
 
     static void ProcessResponseBodyAndEmitEvents(RequestContext *context);
@@ -261,6 +263,22 @@ private:
     static size_t OnWritingMemoryBody(const void *data, size_t size, size_t memBytes, void *userData);
 
     static size_t OnWritingMemoryHeader(const void *data, size_t size, size_t memBytes, void *userData);
+
+    static bool IsAppVisibleResponseCode(long responseCode);
+
+    static bool IsStatusLineBlock(const std::string &headerBlock);
+
+    static std::string GetCurrentResponseHeaderBlock(const std::string &rawHeader);
+
+    static std::string GetLastMetadataResponseHeaderBlock(const std::string &rawHeader);
+
+    static void EmitResponseMetadata(RequestContext *context, uint32_t responseCode,
+                                     std::map<std::string, std::string> &&headerMap);
+
+    static void EmitResponseMetadataFromRawHeader(RequestContext *context, uint32_t responseCode,
+                                                  const std::string &rawHeader);
+
+    static void EmitResponseMetadataFromCurl(RequestContext *context);
 
     static struct curl_slist *MakeHeaders(const std::vector<std::string> &vec);
 

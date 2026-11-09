@@ -71,6 +71,73 @@ static const size_t MAX_LIMIT = HttpConstant::MAX_DATA_LIMIT;
 static constexpr const char *HTTP_AF_ONLYV4 = "ONLY_V4";
 static constexpr const char *HTTP_AF_ONLYV6 = "ONLY_V6";
 static constexpr const char *TLS12_SECURITY_CIPHER_SUITE = R"(DEFAULT:!eNULL:!EXPORT)";
+static constexpr long MIN_APP_VISIBLE_RESPONSE_CODE = 100;
+static constexpr long MAX_APP_VISIBLE_RESPONSE_CODE = 999;
+static constexpr size_t MIN_HTTP_STATUS_LINE_LENGTH = 8;
+static constexpr char HTTP_STATUS_LINE_PREFIX[] = "HTTP/";
+static constexpr size_t HTTP_VERSION_OFFSET = sizeof(HTTP_STATUS_LINE_PREFIX) - 1;
+
+static bool IsAppVisibleResponseCode(long responseCode)
+{
+    return responseCode >= MIN_APP_VISIBLE_RESPONSE_CODE && responseCode <= MAX_APP_VISIBLE_RESPONSE_CODE;
+}
+
+static bool IsStatusLineBlock(const std::string &headerBlock)
+{
+    return headerBlock.size() >= MIN_HTTP_STATUS_LINE_LENGTH &&
+        headerBlock.compare(0, HTTP_VERSION_OFFSET, HTTP_STATUS_LINE_PREFIX) == 0 &&
+        headerBlock[HTTP_VERSION_OFFSET] >= '0' && headerBlock[HTTP_VERSION_OFFSET] <= '9';
+}
+
+static std::string GetCurrentResponseHeaderBlock(const std::string &rawHeader)
+{
+    const std::string &separator = HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR;
+    if (rawHeader.size() < separator.size() || !CommonUtils::EndsWith(rawHeader, separator)) {
+        return {};
+    }
+    size_t end = rawHeader.size() - separator.size();
+    size_t prev = rawHeader.rfind(separator, end > 0 ? end - 1 : 0);
+    size_t start = (prev == std::string::npos) ? 0 : prev + separator.size();
+    if (end < start) {
+        return {};
+    }
+    return rawHeader.substr(start, end - start + separator.size());
+}
+
+static std::string GetLastMetadataResponseHeaderBlock(const std::string &rawHeader)
+{
+    const std::string &separator = HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR;
+    std::string lastBlock;
+    size_t start = 0;
+    while (start < rawHeader.size()) {
+        size_t end = rawHeader.find(separator, start);
+        if (end == std::string::npos) {
+            return IsStatusLineBlock(rawHeader.substr(start)) ? std::string{} : lastBlock;
+        }
+        std::string block = rawHeader.substr(start, end - start + separator.size());
+        if (IsStatusLineBlock(block)) {
+            lastBlock = std::move(block);
+        }
+        start = end + separator.size();
+    }
+    return lastBlock;
+}
+
+static std::map<std::string, std::string> MakeMetadataHeader(const HttpClientResponse &response)
+{
+    std::map<std::string, std::string> headers = response.GetHeaders();
+    std::string setCookies;
+    size_t loop = 0;
+    for (const auto &setCookie : response.GetsetCookie()) {
+        setCookies += setCookie;
+        if (loop + 1 < response.GetsetCookie().size()) {
+            setCookies += HttpConstant::RESPONSE_KEY_SET_COOKIE_SEPARATOR;
+        }
+        ++loop;
+    }
+    headers[HttpConstant::RESPONSE_KEY_SET_COOKIE] = setCookies;
+    return headers;
+}
 
 static constexpr const uint32_t MIN_NON_SYSTEM_NETID = 100;
 static constexpr const uint32_t DUAL_NETWORK_BOOT_COUNT = 2;
@@ -1395,6 +1462,13 @@ void HttpClientTask::OnHeadersReceive(
     onHeadersReceive_ = onHeadersReceive;
 }
 
+void HttpClientTask::OnMetadataReceive(
+    const std::function<void(const HttpClientRequest &request, uint32_t responseCode,
+        std::map<std::string, std::string> headersWithSetCookie)> &onMetadataReceive)
+{
+    onMetadataReceive_ = onMetadataReceive;
+}
+
 void HttpClientTask::OnHeaderReceive(
     const std::function<void(const HttpClientRequest &request, const std::string &)> &onHeaderReceive)
 {
@@ -1436,6 +1510,15 @@ bool HttpClientTask::OffHeadersReceive()
     }
     onHeadersReceive_ = nullptr;
     isHeadersOnce_ = false;
+    return true;
+}
+
+bool HttpClientTask::OffMetadataReceive()
+{
+    if (onMetadataReceive_ == nullptr) {
+        return false;
+    }
+    onMetadataReceive_ = nullptr;
     return true;
 }
 
@@ -1512,6 +1595,43 @@ int HttpClientTask::ProgressCallback(void *userData, curl_off_t dltotal, curl_of
     return 0;
 }
 
+void HttpClientTask::NotifyResponseMetadata()
+{
+    if (canceled_ || !onMetadataReceive_ || curlHandle_ == nullptr ||
+        !CommonUtils::EndsWith(response_.GetHeader(), HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR)) {
+        return;
+    }
+    long responseCode = 0;
+    if (curl_easy_getinfo(curlHandle_, CURLINFO_RESPONSE_CODE, &responseCode) != CURLE_OK ||
+        !IsAppVisibleResponseCode(responseCode)) {
+        return;
+    }
+    std::string currentBlock = GetCurrentResponseHeaderBlock(response_.GetRawHeader());
+    if (!IsStatusLineBlock(currentBlock)) {
+        return;
+    }
+    HttpClientResponse metadataResponse;
+    metadataResponse.SetRawHeader(currentBlock);
+    metadataResponse.ParseHeaders();
+    onMetadataReceive_(request_, static_cast<uint32_t>(responseCode), MakeMetadataHeader(metadataResponse));
+}
+
+void HttpClientTask::NotifyCachedResponseMetadata()
+{
+    if (!onMetadataReceive_) {
+        return;
+    }
+    std::string currentBlock = GetLastMetadataResponseHeaderBlock(response_.GetRawHeader());
+    if (currentBlock.empty()) {
+        return;
+    }
+    HttpClientResponse metadataResponse;
+    metadataResponse.SetRawHeader(currentBlock);
+    metadataResponse.ParseHeaders();
+    onMetadataReceive_(request_, static_cast<uint32_t>(response_.GetResponseCode()),
+                       MakeMetadataHeader(metadataResponse));
+}
+
 size_t HttpClientTask::HeaderReceiveCallback(const void *data, size_t size, size_t memBytes, void *userData)
 {
     auto task = static_cast<HttpClientTask *>(userData);
@@ -1526,6 +1646,10 @@ size_t HttpClientTask::HeaderReceiveCallback(const void *data, size_t size, size
 
     NETSTACK_LOGD("taskId=%{public}d size=%{public}zu memBytes=%{public}zu", task->taskId_, size, memBytes);
 
+    if (size != 0 && memBytes > SIZE_MAX / size) {
+        NETSTACK_LOGE("HeaderReceiveCallback: integer overflow detected");
+        return 0;
+    }
     if (size * memBytes > MAX_LIMIT) {
         NETSTACK_LOGE("size * memBytes(%{public}zu) > MAX_LIMIT(%{public}zu)", size * memBytes, MAX_LIMIT);
         return 0;
@@ -1557,7 +1681,7 @@ size_t HttpClientTask::HeaderReceiveCallback(const void *data, size_t size, size
             task->OffHeadersReceive();
         }
     }
-
+    task->NotifyResponseMetadata();
     return size * memBytes;
 }
 
@@ -2062,6 +2186,7 @@ bool HttpClientTask::ProcessUsingCache()
         return false;
     }
     if (response_.GetResponseCode() == OK) {
+        NotifyCachedResponseMetadata();
         if (onSucceeded_) {
             onSucceeded_(request_, response_);
         }

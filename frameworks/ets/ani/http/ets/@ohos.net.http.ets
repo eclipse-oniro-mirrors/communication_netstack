@@ -314,6 +314,18 @@ export default namespace http {
     hashAlgorithm: 'SHA-256';
   }
 
+  export interface HttpResponseMetadata {
+    responseCode: ResponseCode | int;
+
+    header: Record<string, string>;
+  }
+
+  class HttpResponseMetadataInner implements HttpResponseMetadata {
+    responseCode: ResponseCode | int;
+
+    header: Record<string, string>;
+  }
+
   export interface HttpRequest {
     request(url: string, callback: AsyncCallback<HttpResponse>): void;
 
@@ -334,12 +346,14 @@ export default namespace http {
     destroy(): void;
 
     onHeadersReceive(callback: Callback<Record<string, string>>): void;
+    onMetadataReceive(callback: Callback<HttpResponseMetadata>): void;
     onDataReceive(callback: Callback<ArrayBuffer>): void;
     onDataEnd(callback: Callback<void>): void;
     onDataReceiveProgress(callback: Callback<DataReceiveProgressInfo>): void;
     onDataSendProgress(callback: Callback<DataSendProgressInfo>): void;
 
     offHeadersReceive(callback?: Callback<Record<string, string>>): void;
+    offMetadataReceive(callback?: Callback<HttpResponseMetadata>): void;
     offDataReceive(callback?: Callback<ArrayBuffer>): void;
     offDataEnd(callback?: Callback<void>): void;
     offDataReceiveProgress(callback?: Callback<DataReceiveProgressInfo>): void;
@@ -418,12 +432,14 @@ export default namespace http {
     native destroy(): void;
 
     native onHeadersReceiveInner(callback: Callback<Record<string, string>>): void;
+    native onMetadataReceiveInner(callback: Callback<HttpResponseMetadata>): void;
     native onDataReceiveInner(callback: Callback<ArrayBuffer>): void;
     native onDataEndInner(callback: Callback<void>): void;
     native onDataReceiveProgressInner(callback: Callback<DataReceiveProgressInfo>): void;
     native onDataSendProgressInner(callback: Callback<DataSendProgressInfo>): void;
 
     native offHeadersReceiveInner(callback?: Callback<Record<string, string>>): void;
+    native offMetadataReceiveInner(callback?: Callback<HttpResponseMetadata>): void;
     native offDataReceiveInner(callback?: Callback<ArrayBuffer>): void;
     native offDataEndInner(callback?: Callback<void>): void;
     native offDataReceiveProgressInner(callback?: Callback<DataReceiveProgressInfo>): void;
@@ -433,6 +449,10 @@ export default namespace http {
 
     onHeadersReceive(callback: Callback<Record<string, string>>): void {
       this.onHeadersReceiveInner(callback);
+    }
+
+    onMetadataReceive(callback: Callback<HttpResponseMetadata>): void {
+      this.onMetadataReceiveInner(callback);
     }
 
     onDataReceive(callback: Callback<ArrayBuffer>): void {
@@ -456,6 +476,14 @@ export default namespace http {
         this.offHeadersReceiveInner()
       } else {
         this.offHeadersReceiveInner(callback)
+      }
+    }
+
+    offMetadataReceive(callback?: Callback<HttpResponseMetadata>): void {
+      if (callback === undefined) {
+        this.offMetadataReceiveInner()
+      } else {
+        this.offMetadataReceiveInner(callback)
       }
     }
 

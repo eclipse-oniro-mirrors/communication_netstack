@@ -49,6 +49,7 @@ ohos_unittest("http_client_unittest") {
     "$NETSTACK_INNERKITS_DIR/http_client/cache/base64/src/http_client_base64_utils.cpp",
     "$SUBSYSTEM_DIR/netstack/utils/common_utils/src/netstack_common_utils.cpp",
     "HttpClientErrorTest.cpp",
+    "HttpClientMetadataTest.cpp",
     "HttpClientRequestTest.cpp",
     "HttpClientResponseTest.cpp",
     "HttpClientTaskTest.cpp",

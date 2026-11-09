@@ -39,11 +39,13 @@ ani_rs::ani_constructor! {
         "destroy" : http::destroy,
 
         "onHeadersReceiveInner" : http::on_headers_receive,
+        "onMetadataReceiveInner" : http::on_metadata_receive,
         "onDataReceiveInner" : http::on_data_receive,
         "onDataEndInner" : http::on_data_end,
         "onDataReceiveProgressInner" : http::on_data_receive_progress,
         "onDataSendProgressInner" : http::on_data_send_progress,
         "offHeadersReceiveInner" : http::off_headers_receive,
+        "offMetadataReceiveInner" : http::off_metadata_receive,
         "offDataReceiveInner" : http::off_data_receive,
         "offDataEndInner" : http::off_data_end,
         "offDataReceiveProgressInner" : http::off_data_receive_progress,
