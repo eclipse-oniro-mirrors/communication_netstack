@@ -14,6 +14,7 @@
  */
 
 #include "http_interceptor_mgr.h"
+#include "http_interceptor_snapshot.h"
 #include "ffrt.h"
 #include "netstack_log.h"
 #include "securec.h"
@@ -57,12 +58,14 @@ std::shared_ptr<OH_Http_Interceptor_Response> HttpInterceptorMgr::CreateHttpInte
     // LCOV_EXCL_STOP
     std::shared_ptr<OH_Http_Interceptor_Response> resp =
         std::shared_ptr<OH_Http_Interceptor_Response>(ptr, [](OH_Http_Interceptor_Response *r) {
+            HttpInterceptorSnapshotStore::RemoveResponse(r);
             DestroyHttpInterceptorResponse(r);
         });
     InitHttpBuffer(&resp->body);
     resp->headers = nullptr;
     resp->responseCode = OH_HTTP_OK;
     resp->performanceTiming = { 0 };
+    HttpInterceptorSnapshotStore::RegisterResponse(resp.get());
     return resp;
 }
 
@@ -242,6 +245,7 @@ void HttpInterceptorMgr::CopyHttpInterceResponse(
     dst->responseCode = src->responseCode;
     dst->headers = DeepCopyHeaders(src->headers);
     dst->performanceTiming = src->performanceTiming;
+    HttpInterceptorSnapshotStore::CopySnapshot(src.get(), dst.get());
 }
 
 std::shared_ptr<OH_Http_Interceptor_Request> HttpInterceptorMgr::PrepareReadRequest(
@@ -294,7 +298,8 @@ void HttpInterceptorMgr::IteratorReadResponseInterceptor(std::shared_ptr<OH_Http
         }
         for (const auto &interceptor : interceptors) {
             if (interceptor->type == OH_TYPE_READ_ONLY && interceptor->handler != nullptr && interceptor->enabled) {
-                (void)interceptor->handler(readReq ? readReq.get() : nullptr, readResp.get(), nullptr);
+                (void)HttpInterceptorSnapshotStore::InvokeHandler(interceptor->handler,
+                    readReq ? readReq.get() : nullptr, readResp.get(), nullptr);
             }
         }
         NETSTACK_LOGD("ReadOnlyResponseThread exec finish");
@@ -330,7 +335,8 @@ OH_Interceptor_Result HttpInterceptorMgr::IteratorResponseInterceptor(
         if (interceptor->type != OH_TYPE_READ_ONLY && interceptor->type == type && interceptor->handler != nullptr &&
             interceptor->enabled) {
             int32_t isModifiedFlag = 0;
-            OH_Interceptor_Result ret = interceptor->handler(req ? req.get() : nullptr, respTmp.get(), &isModifiedFlag);
+            OH_Interceptor_Result ret = HttpInterceptorSnapshotStore::InvokeHandler(interceptor->handler,
+                req ? req.get() : nullptr, respTmp.get(), &isModifiedFlag);
             if (isModifiedFlag) {
                 isModified = true;
             }

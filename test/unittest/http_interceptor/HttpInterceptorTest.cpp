@@ -16,8 +16,10 @@
 #include "gtest/gtest.h"
 #include <cstring>
 #include <iostream>
+#include "securec.h"
 #define private public
 #include "http_interceptor_mgr.h"
+#include "http_interceptor_snapshot.h"
 
 class HttpInterceptorTest : public testing::Test {
 public:
@@ -204,6 +206,69 @@ OH_Http_Interceptor g_response_readonly_interceptor3 = {
     .enabled = 0,
     .handler = OH_Http_InterceptorHandler,
 };
+
+constexpr int32_t SNAPSHOT_GROUP_ID = 1000;
+constexpr double SNAPSHOT_DNS_TIMING_MS = 1.5;
+constexpr double SNAPSHOT_RESPONSE_HEADER_TIMING_MS = 2.5;
+constexpr double SNAPSHOT_RESPONSE_BODY_TIMING_MS = 3.5;
+constexpr double SNAPSHOT_TOTAL_TIMING_MS = 4.5;
+constexpr int32_t SNAPSHOT_LOCAL_PORT = 1234;
+constexpr int32_t SNAPSHOT_REMOTE_PORT = 443;
+constexpr int32_t SNAPSHOT_REDIRECT_COUNT = 2;
+int32_t g_snapshotTimingRet = -1;
+int32_t g_snapshotConnectionRet = -1;
+OH_Http_PerformanceTimingInfo g_snapshotTiming = {};
+OH_Http_ConnectionExtraInfo g_snapshotConnection = {};
+
+OH_Interceptor_Result SnapshotHandler(
+    OH_Http_Interceptor_Request *request, OH_Http_Interceptor_Response *response, int32_t *isModified)
+{
+    (void)request;
+    (void)isModified;
+    g_snapshotTimingRet = HttpInterceptorSnapshotStore::GetTiming(response, &g_snapshotTiming);
+    g_snapshotConnectionRet = HttpInterceptorSnapshotStore::GetConnection(response, &g_snapshotConnection);
+    return OH_CONTINUE;
+}
+
+OH_Http_Interceptor g_snapshot_readonly_interceptor = {
+    .groupId = SNAPSHOT_GROUP_ID,
+    .stage = OH_STAGE_RESPONSE,
+    .type = OH_TYPE_READ_ONLY,
+    .enabled = 0,
+    .handler = SnapshotHandler,
+};
+
+OH_Http_Interceptor g_snapshot_modify_interceptor = {
+    .groupId = SNAPSHOT_GROUP_ID,
+    .stage = OH_STAGE_RESPONSE,
+    .type = OH_TYPE_MODIFY_NETWORK_KIT,
+    .enabled = 0,
+    .handler = SnapshotHandler,
+};
+
+void InitTestSnapshot(const std::shared_ptr<OH_Http_Interceptor_Response> &resp)
+{
+    HttpInterceptorSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.hasTiming = true;
+    snapshot.hasConnectionInfo = true;
+    snapshot.timing.dnsTiming = SNAPSHOT_DNS_TIMING_MS;
+    snapshot.timing.responseHeaderTiming = SNAPSHOT_RESPONSE_HEADER_TIMING_MS;
+    snapshot.timing.responseBodyTiming = SNAPSHOT_RESPONSE_BODY_TIMING_MS;
+    snapshot.timing.totalTiming = SNAPSHOT_TOTAL_TIMING_MS;
+    snapshot.connection.tlsVersion = OH_HTTP_TLS_VERSION_1_2;
+    ASSERT_EQ(strcpy_s(snapshot.connection.cipherSuite, sizeof(snapshot.connection.cipherSuite),
+        "TLS_AES_128_GCM_SHA256"), EOK);
+    ASSERT_EQ(strcpy_s(snapshot.connection.localAddress, sizeof(snapshot.connection.localAddress), "127.0.0.1"), EOK);
+    ASSERT_EQ(strcpy_s(snapshot.connection.remoteAddress, sizeof(snapshot.connection.remoteAddress), "10.0.0.1"), EOK);
+    snapshot.connection.localPort = SNAPSHOT_LOCAL_PORT;
+    snapshot.connection.remotePort = SNAPSHOT_REMOTE_PORT;
+    snapshot.connection.isReusedConnection = 1;
+    snapshot.connection.redirectCount = SNAPSHOT_REDIRECT_COUNT;
+    ASSERT_EQ(strcpy_s(snapshot.connection.networkProtocolName, sizeof(snapshot.connection.networkProtocolName),
+        "HTTP/2"), EOK);
+    HttpInterceptorSnapshotStore::SetSnapshot(resp.get(), snapshot);
+}
 
 HWTEST_F(HttpInterceptorTest, SetAllInterceptorEnabledTest001, TestSize.Level1)
 {
@@ -867,5 +932,91 @@ HWTEST_F(HttpInterceptorTest, CurlParseHeaderRawPtr_InvalidHeaders, TestSize.Lev
     }
     curl_slist_free_all(result);
     EXPECT_EQ(count, 2);
+}
+
+HWTEST_F(HttpInterceptorTest, SnapshotStoreTest001, TestSize.Level1)
+{
+    std::shared_ptr<HttpInterceptorMgr> mgr = std::make_shared<HttpInterceptorMgr>();
+    auto resp = mgr->CreateHttpInterceptorResponse();
+    ASSERT_NE(resp, nullptr);
+    InitTestSnapshot(resp);
+
+    OH_Http_PerformanceTimingInfo timing = {};
+    timing.dnsTiming = 99.0;
+    EXPECT_EQ(HttpInterceptorSnapshotStore::GetTiming(resp.get(), &timing), OH_HTTP_PARAMETER_ERROR);
+    EXPECT_DOUBLE_EQ(timing.dnsTiming, 99.0);
+
+    g_snapshotTimingRet = -1;
+    g_snapshotConnectionRet = -1;
+    EXPECT_EQ(HttpInterceptorSnapshotStore::InvokeHandler(SnapshotHandler, nullptr, resp.get(), nullptr), OH_CONTINUE);
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_RESULT_OK);
+    EXPECT_EQ(g_snapshotConnectionRet, OH_HTTP_RESULT_OK);
+    EXPECT_DOUBLE_EQ(g_snapshotTiming.dnsTiming, SNAPSHOT_DNS_TIMING_MS);
+    EXPECT_EQ(g_snapshotConnection.tlsVersion, OH_HTTP_TLS_VERSION_1_2);
+    EXPECT_EQ(g_snapshotConnection.localPort, SNAPSHOT_LOCAL_PORT);
+    EXPECT_EQ(g_snapshotConnection.remotePort, SNAPSHOT_REMOTE_PORT);
+    EXPECT_EQ(g_snapshotConnection.isReusedConnection, 1);
+    EXPECT_EQ(g_snapshotConnection.redirectCount, SNAPSHOT_REDIRECT_COUNT);
+
+    auto copy = mgr->CreateHttpInterceptorResponse();
+    ASSERT_NE(copy, nullptr);
+    HttpInterceptorSnapshotStore::CopySnapshot(resp.get(), copy.get());
+    g_snapshotTimingRet = -1;
+    g_snapshotConnectionRet = -1;
+    EXPECT_EQ(HttpInterceptorSnapshotStore::InvokeHandler(SnapshotHandler, nullptr, copy.get(), nullptr), OH_CONTINUE);
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_RESULT_OK);
+    EXPECT_EQ(g_snapshotConnectionRet, OH_HTTP_RESULT_OK);
+
+    HttpInterceptorSnapshotStore::RemoveResponse(resp.get());
+    g_snapshotTimingRet = -1;
+    EXPECT_EQ(HttpInterceptorSnapshotStore::InvokeHandler(SnapshotHandler, nullptr, resp.get(), nullptr), OH_CONTINUE);
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_PARAMETER_ERROR);
+}
+
+HWTEST_F(HttpInterceptorTest, IteratorResponseInterceptorSnapshotReadOnly, TestSize.Level1)
+{
+    std::shared_ptr<HttpInterceptorMgr> mgr = std::make_shared<HttpInterceptorMgr>();
+    auto resp = mgr->CreateHttpInterceptorResponse();
+    ASSERT_NE(resp, nullptr);
+    InitTestSnapshot(resp);
+    EXPECT_EQ(mgr->AddInterceptor(&g_snapshot_readonly_interceptor), OH_HTTP_RESULT_OK);
+    EXPECT_EQ(mgr->SetAllInterceptorEnabled(SNAPSHOT_GROUP_ID, 1), OH_HTTP_RESULT_OK);
+
+    g_snapshotTimingRet = -1;
+    g_snapshotConnectionRet = -1;
+    bool isModified = false;
+    EXPECT_EQ(mgr->IteratorResponseInterceptor(resp, isModified), OH_CONTINUE);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_RESULT_OK);
+    EXPECT_EQ(g_snapshotConnectionRet, OH_HTTP_RESULT_OK);
+
+    EXPECT_EQ(mgr->DeleteInterceptor(&g_snapshot_readonly_interceptor), OH_HTTP_RESULT_OK);
+    EXPECT_EQ(mgr->SetAllInterceptorEnabled(SNAPSHOT_GROUP_ID, 0), OH_HTTP_RESULT_OK);
+}
+
+HWTEST_F(HttpInterceptorTest, IteratorResponseInterceptorSnapshotDeepCopy, TestSize.Level1)
+{
+    std::shared_ptr<HttpInterceptorMgr> mgr = std::make_shared<HttpInterceptorMgr>();
+    auto resp = mgr->CreateHttpInterceptorResponse();
+    ASSERT_NE(resp, nullptr);
+    InitTestSnapshot(resp);
+    EXPECT_EQ(mgr->AddInterceptor(&g_snapshot_modify_interceptor), OH_HTTP_RESULT_OK);
+    EXPECT_EQ(mgr->SetAllInterceptorEnabled(SNAPSHOT_GROUP_ID, 1), OH_HTTP_RESULT_OK);
+
+    g_snapshotTimingRet = -1;
+    g_snapshotConnectionRet = -1;
+    bool isModified = false;
+    EXPECT_EQ(mgr->IteratorResponseInterceptor(resp, isModified, OH_TYPE_MODIFY_NETWORK_KIT, true), OH_CONTINUE);
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_RESULT_OK);
+    EXPECT_EQ(g_snapshotConnectionRet, OH_HTTP_RESULT_OK);
+
+    g_snapshotTimingRet = -1;
+    g_snapshotConnectionRet = -1;
+    EXPECT_EQ(mgr->IteratorResponseInterceptor(resp, isModified, OH_TYPE_MODIFY_NETWORK_KIT, false), OH_CONTINUE);
+    EXPECT_EQ(g_snapshotTimingRet, OH_HTTP_RESULT_OK);
+    EXPECT_EQ(g_snapshotConnectionRet, OH_HTTP_RESULT_OK);
+
+    EXPECT_EQ(mgr->DeleteInterceptor(&g_snapshot_modify_interceptor), OH_HTTP_RESULT_OK);
+    EXPECT_EQ(mgr->SetAllInterceptorEnabled(SNAPSHOT_GROUP_ID, 0), OH_HTTP_RESULT_OK);
 }
 } // namespace

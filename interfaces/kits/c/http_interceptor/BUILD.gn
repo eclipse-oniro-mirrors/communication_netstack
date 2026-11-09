@@ -27,6 +27,7 @@ ohos_shared_library("http_interceptor_ndk") {
   output_extension = "so"
   include_dirs = [
     "$NETSTACK_DIR/interfaces/kits/c/http_interceptor/include",
+    "$NETSTACK_DIR/interfaces/innerkits/http_interceptor/include",
     "$NETSTACK_DIR/utils/common_utils/include",
     "$NETSTACK_DIR/utils/log/include",
   ]
@@ -35,6 +36,7 @@ ohos_shared_library("http_interceptor_ndk") {
 
   deps = [
     "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor",
+    "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor_snapshot",
     "$NETSTACK_DIR/utils:stack_utils_common",
   ]
 

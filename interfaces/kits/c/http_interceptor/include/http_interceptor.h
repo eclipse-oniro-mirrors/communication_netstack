@@ -118,6 +118,50 @@ int32_t OH_Http_StartAllInterceptors(int32_t groupId);
  */
 int32_t OH_Http_StopAllInterceptors(int32_t groupId);
 
+/**
+ * @brief Gets the complete performance timing information of an HTTP response inside the
+ *     interceptor handler callback.
+ *
+ * @param response [in] HTTP response passed to the interceptor handler. Must not be NULL.
+ *     The pointer is owned by Network Kit and is only valid inside the interceptor handler
+ *     callback. It becomes invalid after the callback returns and must not be released by
+ *     the caller.
+ * @param timingInfo [out] Pointer to {@link OH_Http_PerformanceTimingInfo} to receive the
+ *     timing data. Must not be NULL. No initialization is required. On failure, the
+ *     structure is left unchanged.
+ * @return {@link OH_HTTP_RESULT_OK} 0 on success.
+ *     {@link OH_HTTP_PARAMETER_ERROR} 401 if a parameter is invalid, the response was not
+ *     created by Network Kit, or the timing information is not available.
+ * @note This function can only be called inside the interceptor handler callback with the
+ *     response pointer passed to the handler. The returned data is only valid inside that
+ *     callback.
+ * @since 26.2.0
+ */
+int32_t OH_Http_GetResponsePerformanceTimingInfo(const struct OH_Http_Interceptor_Response *response,
+                                                 OH_Http_PerformanceTimingInfo *timingInfo);
+
+/**
+ * @brief Gets the extra connection information of an HTTP response inside the interceptor
+ *     handler callback.
+ *
+ * @param response [in] HTTP response passed to the interceptor handler. Must not be NULL.
+ *     The pointer is owned by Network Kit and is only valid inside the interceptor handler
+ *     callback. It becomes invalid after the callback returns and must not be released by
+ *     the caller.
+ * @param info [out] Pointer to {@link OH_Http_ConnectionExtraInfo} to receive the connection
+ *     information. Must not be NULL. No initialization is required. On failure, the
+ *     structure is left unchanged.
+ * @return {@link OH_HTTP_RESULT_OK} 0 on success.
+ *     {@link OH_HTTP_PARAMETER_ERROR} 401 if a parameter is invalid, the response was not
+ *     created by Network Kit, or the connection information is not available.
+ * @note This function can only be called inside the interceptor handler callback with the
+ *     response pointer passed to the handler. For plain HTTP, tlsVersion is
+ *     OH_HTTP_TLS_VERSION_DEFAULT and cipherSuite is empty.
+ * @since 26.2.0
+ */
+int32_t OH_Http_GetResponseConnectionExtraInfo(const struct OH_Http_Interceptor_Response *response,
+                                               OH_Http_ConnectionExtraInfo *info);
+
 #ifdef __cplusplus
 }
 #endif
