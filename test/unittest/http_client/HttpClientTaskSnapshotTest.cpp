@@ -308,12 +308,12 @@ HWTEST_F(HttpClientTaskSnapshotTest, CopyCStringCompleteTruncatedAndFailed, Test
 
 HWTEST_F(HttpClientTaskSnapshotTest, ConvertAllTlsVersions, TestSize.Level1)
 {
-    EXPECT_EQ(ConvertOpenSslTlsVersion(nullptr), OH_HTTP_TLS_VERSION_DEFAULT);
-    EXPECT_EQ(ConvertOpenSslTlsVersion("TLSv1"), OH_HTTP_TLS_VERSION_1_0);
-    EXPECT_EQ(ConvertOpenSslTlsVersion("TLSv1.1"), OH_HTTP_TLS_VERSION_1_1);
-    EXPECT_EQ(ConvertOpenSslTlsVersion("TLSv1.2"), OH_HTTP_TLS_VERSION_1_2);
-    EXPECT_EQ(ConvertOpenSslTlsVersion("TLSv1.3"), OH_HTTP_TLS_VERSION_1_3);
-    EXPECT_EQ(ConvertOpenSslTlsVersion("unknown"), OH_HTTP_TLS_VERSION_DEFAULT);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL(""), TlsVersion::DEFAULT);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL("TLSv1"), TlsVersion::TLSv1_0);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL("TLSv1.1"), TlsVersion::TLSv1_1);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL("TLSv1.2"), TlsVersion::TLSv1_2);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL("TLSv1.3"), TlsVersion::TLSv1_3);
+    EXPECT_EQ(ConvertTlsVersionFromOpenSSL("unknown"), TlsVersion::DEFAULT);
 }
 
 HWTEST_F(HttpClientTaskSnapshotTest, TlsNullHandleAndSchemeFailure, TestSize.Level1)
@@ -356,6 +356,12 @@ HWTEST_F(HttpClientTaskSnapshotTest, TlsVersionCipherAndValueCopies, TestSize.Le
     auto info = GetHttpTlsInfo(FakeHandle());
     EXPECT_EQ(info.tlsVersion, OH_HTTP_TLS_VERSION_1_2);
     EXPECT_STREQ(info.cipherSuite, "TLS_AES_128_GCM_SHA256");
+    g_stub.version = nullptr;
+    auto nullVersion = GetHttpTlsInfo(FakeHandle());
+    EXPECT_EQ(nullVersion.tlsVersion, OH_HTTP_TLS_VERSION_DEFAULT);
+    EXPECT_STREQ(nullVersion.cipherSuite, "TLS_AES_128_GCM_SHA256");
+    g_stub.version = "unknown";
+    EXPECT_EQ(GetHttpTlsInfo(FakeHandle()).tlsVersion, OH_HTTP_TLS_VERSION_DEFAULT);
     g_stub.version = "TLSv1.3";
     g_stub.cipher = "ECDHE-RSA-AES128-GCM-SHA256";
     auto next = GetHttpTlsInfo(FakeHandle());

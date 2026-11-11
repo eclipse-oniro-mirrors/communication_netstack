@@ -89,9 +89,17 @@ static constexpr const int SSL_CTX_EX_DATA_REQUEST_CONTEXT_INDEX = 1;
 
 std::atomic<uint32_t> HttpClientTask::nextTaskId_(0);
 
+[[maybe_unused]] static TlsVersion ConvertTlsVersionFromOpenSSL(const std::string &tlsVersion);
+
 #if ENABLE_HTTP_GLOBAL_INTERCEPT
 namespace {
 constexpr double MICROSECONDS_PER_MILLISECOND = 1000.0;
+
+static_assert(static_cast<int32_t>(TlsVersion::DEFAULT) == OH_HTTP_TLS_VERSION_DEFAULT);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_0) == OH_HTTP_TLS_VERSION_1_0);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_1) == OH_HTTP_TLS_VERSION_1_1);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_2) == OH_HTTP_TLS_VERSION_1_2);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_3) == OH_HTTP_TLS_VERSION_1_3);
 
 struct HttpTlsInfo {
     int32_t tlsVersion = OH_HTTP_TLS_VERSION_DEFAULT;
@@ -171,8 +179,23 @@ HttpTimingState GetTaskTiming(unsigned int taskId)
     return iter->second;
 }
 
+bool HasTaskTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    return iter != g_httpTimingMap.end() && iter->second.startUs > 0;
+}
+
 void EraseTaskTiming(unsigned int taskId)
 {
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(g_httpTimingMutex);
     if (g_httpTimingMap.erase(taskId) > 0) {
         g_httpTimingTaskCount.fetch_sub(1, std::memory_order_relaxed);
@@ -199,26 +222,6 @@ void CopyCString(char *dst, size_t dstSize, const char *src)
     dst[len] = '\0';
 }
 
-OH_Http_TlsVersion ConvertOpenSslTlsVersion(const char *version)
-{
-    if (version == nullptr) {
-        return OH_HTTP_TLS_VERSION_DEFAULT;
-    }
-    if (strcmp(version, "TLSv1") == 0) {
-        return OH_HTTP_TLS_VERSION_1_0;
-    }
-    if (strcmp(version, "TLSv1.1") == 0) {
-        return OH_HTTP_TLS_VERSION_1_1;
-    }
-    if (strcmp(version, "TLSv1.2") == 0) {
-        return OH_HTTP_TLS_VERSION_1_2;
-    }
-    if (strcmp(version, "TLSv1.3") == 0) {
-        return OH_HTTP_TLS_VERSION_1_3;
-    }
-    return OH_HTTP_TLS_VERSION_DEFAULT;
-}
-
 HttpTlsInfo GetHttpTlsInfo(CURL *handle)
 {
     HttpTlsInfo info;
@@ -241,7 +244,10 @@ HttpTlsInfo GetHttpTlsInfo(CURL *handle)
     }
 
     SSL *ssl = static_cast<SSL *>(tlsInfo->internals);
-    info.tlsVersion = static_cast<int32_t>(ConvertOpenSslTlsVersion(SSL_get_version(ssl)));
+    const char *version = SSL_get_version(ssl);
+    if (version != nullptr) {
+        info.tlsVersion = static_cast<int32_t>(ConvertTlsVersionFromOpenSSL(version));
+    }
     const char *cipher = SSL_get_cipher(ssl);
     if (cipher != nullptr) {
         auto cipherSuite = GetCipherSuiteFromInnerName(cipher);
@@ -253,7 +259,7 @@ HttpTlsInfo GetHttpTlsInfo(CURL *handle)
 
 void UpdateHeaderTiming(unsigned int taskId, CURL *handle)
 {
-    if (GetTaskTiming(taskId).startUs == 0) {
+    if (!HasTaskTiming(taskId)) {
         return;
     }
     int64_t headerUs = GetNowUs();
