@@ -659,8 +659,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_CrossSignedFallback_030
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, untrusted, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, untrusted, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     ASSERT_EQ(result, 1);
     ASSERT_EQ(verifyError, X509_V_OK);
     ASSERT_NE(verifiedChain, nullptr);
@@ -704,8 +705,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_NoTrustedPath_031,
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, untrusted, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, untrusted, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     EXPECT_EQ(result, 0);
     EXPECT_EQ(verifiedChain, nullptr);
     EXPECT_EQ(verifyError, baselineError);
@@ -729,13 +731,13 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_InvalidInput_032,
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
     EXPECT_EQ(CertChain::VerifyMultiCandidateChains(
-        nullptr, nullptr, store, &verifiedChain, &verifyError), -1);
+        {nullptr, nullptr, store, nullptr}, {&verifiedChain, &verifyError}), -1);
     EXPECT_EQ(CertChain::VerifyMultiCandidateChains(
-        leaf, nullptr, nullptr, &verifiedChain, &verifyError), -1);
+        {leaf, nullptr, nullptr, nullptr}, {&verifiedChain, &verifyError}), -1);
     EXPECT_EQ(CertChain::VerifyMultiCandidateChains(
-        leaf, nullptr, store, nullptr, &verifyError), -1);
+        {leaf, nullptr, store, nullptr}, {nullptr, &verifyError}), -1);
     EXPECT_EQ(CertChain::VerifyMultiCandidateChains(
-        leaf, nullptr, store, &verifiedChain, nullptr), -1);
+        {leaf, nullptr, store, nullptr}, {&verifiedChain, nullptr}), -1);
     EXPECT_EQ(CertChain::CustomCertVerifyCallback(nullptr, nullptr), 0);
 
     X509_STORE_CTX *emptyContext = X509_STORE_CTX_new();
@@ -769,8 +771,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_OriginalPathSuccess_033
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, untrusted, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, untrusted, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     ASSERT_EQ(result, 1);
     EXPECT_EQ(verifyError, X509_V_OK);
     ASSERT_NE(verifiedChain, nullptr);
@@ -795,8 +798,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_NoCandidates_034,
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, nullptr, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, nullptr, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     EXPECT_EQ(result, 0);
     EXPECT_EQ(verifiedChain, nullptr);
     EXPECT_NE(verifyError, X509_V_OK);
@@ -827,8 +831,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_TrustedSelfRoot_035,
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, untrusted, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, untrusted, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     ASSERT_EQ(result, 1);
     EXPECT_EQ(verifyError, X509_V_OK);
     ASSERT_NE(verifiedChain, nullptr);
@@ -920,8 +925,9 @@ HWTEST_F(VerifyCertChainTest, VerifyMultiCandidateChains_CrossOnlyWithNewRoot_03
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = CertChain::VerifyMultiCandidateChains(
-        leaf, untrusted, store, &verifiedChain, &verifyError);
+    const CertChain::VerifyChainInput input = {leaf, untrusted, store, nullptr};
+    const CertChain::VerifyChainOutput output = {&verifiedChain, &verifyError};
+    int result = CertChain::VerifyMultiCandidateChains(input, output);
     ASSERT_EQ(result, 1);
     EXPECT_EQ(verifyError, X509_V_OK);
     ASSERT_NE(verifiedChain, nullptr);
