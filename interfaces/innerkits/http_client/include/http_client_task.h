@@ -234,6 +234,13 @@ public:
         std::map<std::string, std::string> headersWithSetCookie)> &onHeadersReceive);
 
     /**
+     * Sets a callback function to be called when response metadata (status code and headers) is received.
+     * @param onMetadataReceive The callback function to be called when a complete response header block is received.
+     */
+    void OnMetadataReceive(const std::function<void(const HttpClientRequest &request, uint32_t responseCode,
+        std::map<std::string, std::string> headersWithSetCookie)> &onMetadataReceive);
+
+    /**
      * Sets the response received from the server for this HTTP request.
      * @param response The HttpClientResponse object representing the response from the server.
      */
@@ -245,6 +252,7 @@ public:
     bool OffProgress();
     bool OffHeaderReceive();
     bool OffHeadersReceive();
+    bool OffMetadataReceive();
     void SetIsHeaderOnce(bool isOnce);
     bool IsHeaderOnce() const;
     void SetIsHeadersOnce(bool isOnce);
@@ -454,6 +462,10 @@ private:
      */
     static size_t DataReceiveCallback(const void *data, size_t size, size_t memBytes, void *userData);
 
+    void NotifyResponseMetadata();
+
+    void NotifyCachedResponseMetadata();
+
     /**
      * Callback function used to receive header data in the HTTP response.
      * @param data Pointer to the received header data.
@@ -655,6 +667,8 @@ private:
         onProgress_;
     std::function<void(const HttpClientRequest &request, std::map<std::string, std::string> headerWithSetCookie)>
         onHeadersReceive_;
+    std::function<void(const HttpClientRequest &request, uint32_t responseCode,
+        std::map<std::string, std::string> headerWithSetCookie)> onMetadataReceive_;
     std::function<void(const HttpClientRequest &request, const std::string &header)> onHeaderReceive_;
     bool isHeaderOnce_;
     bool isHeadersOnce_;

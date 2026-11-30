@@ -23,5 +23,6 @@ static constexpr const char *ON_DATA_RECEIVE_PROGRESS = "dataReceiveProgress";
 static constexpr const char *ON_DATA_SEND_PROGRESS = "dataSendProgress";
 
 static constexpr const char *ON_HEADERS_RECEIVE = "headersReceive";
+static constexpr const char *ON_METADATA_RECEIVE = "metadataReceive";
 
 #endif /* COMMUNICATIONNETSTACK_EVENT_LIST_H */

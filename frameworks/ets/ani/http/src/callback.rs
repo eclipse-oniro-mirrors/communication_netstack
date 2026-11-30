@@ -26,7 +26,7 @@ use netstack_rs::{error::HttpErrorCode, request::RequestCallback};
 
 use crate::bridge::{
     convert_to_business_error, ConnectionExtraInfo, DataReceiveProgressInfo, DataSendProgressInfo, HttpDataType,
-    HttpResponse, PerformanceTiming, ResponseCodeOutput
+    HttpResponse, HttpResponseMetadata, PerformanceTiming, ResponseCodeOutput
 };
 
 pub struct TaskCallback {
@@ -34,6 +34,7 @@ pub struct TaskCallback {
     pub on_response_in_stream: Option<GlobalRefAsyncCallback<(i32,)>>,
     pub on_header_receive: Option<GlobalRefAsyncCallback<(String,)>>,
     pub on_headers_receive: Option<GlobalRefCallback<(HashMap<String, String>,)>>,
+    pub on_metadata_receive: Option<GlobalRefCallback<(HttpResponseMetadata,)>>,
     pub on_data_receive: Option<GlobalRefCallback<(Vec<u8>,)>>,
     pub on_data_end: Option<GlobalRefCallback<()>>,
     pub on_data_receive_progress: Option<GlobalRefCallback<(DataReceiveProgressInfo,)>>,
@@ -49,6 +50,7 @@ impl TaskCallback {
             on_response_in_stream: None,
             on_header_receive: None,
             on_headers_receive: None,
+            on_metadata_receive: None,
             on_data_receive: None,
             on_data_end: None,
             on_data_receive_progress: None,
@@ -64,6 +66,7 @@ impl TaskCallback {
             on_response_in_stream: None,
             on_header_receive: self.on_header_receive.clone(),
             on_headers_receive: self.on_headers_receive.clone(),
+            on_metadata_receive: self.on_metadata_receive.clone(),
             on_data_receive: self.on_data_receive.clone(),
             on_data_end: self.on_data_end.clone(),
             on_data_receive_progress: self.on_data_receive_progress.clone(),
@@ -256,6 +259,17 @@ impl RequestCallback for TaskCallback {
         if let Some(callback) = self.on_headers_receive.as_ref() {
             info!("on_headers_receive callback set");
             callback.execute((headers.clone(),));
+        }
+    }
+
+    fn on_metadata_receive(&mut self, response_code: u32, headers: HashMap<String, String>) {
+        if let Some(callback) = self.on_metadata_receive.as_ref() {
+            info!("on_metadata_receive callback set");
+            let metadata = HttpResponseMetadata {
+                response_code: ResponseCodeOutput::I32(response_code as i32),
+                header: headers,
+            };
+            callback.execute((metadata,));
         }
     }
 }

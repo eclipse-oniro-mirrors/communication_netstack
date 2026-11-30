@@ -1664,6 +1664,34 @@ declare namespace http {
      * @since 12
      */
     off(type: 'dataSendProgress', callback?: Callback<DataSendProgressInfo>): void
+
+    /**
+     * Subscribe to the `metadataReceive` event. Callback is triggered when the streaming HTTP receives the response
+     * metadata (status code + response header). The callback carries HttpResponseMetadata and notifies the upper layer
+     * before the body block data is returned. Each complete response header block, including informational (1xx)
+     * responses and each redirect response, triggers a callback. The first callback may not be the final response.
+     * The original event remains unchanged.
+     *
+     * @param { Callback<HttpResponseMetadata> } callback - Required callback used to receive the response code and
+     *        response headers when a complete response header block is received.
+     * @syscap SystemCapability.Communication.NetStack
+     * @stagemodelonly
+     * @since 26.1.0 dynamic&static
+     */
+    onMetadataReceive(callback: Callback<HttpResponseMetadata>): void;
+
+    /**
+     * Unsubscribe from the `metadataReceive` event.
+     *
+     * @param { Callback<HttpResponseMetadata> } [callback] - callback to return the result. You can use the
+     *        Callback on function, if you want to cancel listening on a certain type of event. If you do not pass the
+     *        callback, all events will be unmonitored.
+     *        <br>Default value: Undefined.
+     * @syscap SystemCapability.Communication.NetStack
+     * @stagemodelonly
+     * @since 26.1.0 dynamic&static
+     */
+    offMetadataReceive(callback?: Callback<HttpResponseMetadata>): void;
   }
 
   /**
@@ -2911,6 +2939,35 @@ declare namespace http {
      * @since 12
      */
     performanceTiming: PerformanceTiming;
+  }
+
+  /**
+   * Defines the HttpResponseMetadata to an HTTP request.
+   *
+   * @syscap SystemCapability.Communication.NetStack
+   * @stagemodelonly
+   * @since 26.1.0 dynamic&static
+   */
+  export interface HttpResponseMetadata {
+    /**
+     * Result code for an HTTP request. If the callback function is successfully executed, a result code defined in
+     * [ResponseCode]{@link http.ResponseCode} will be returned. Otherwise, an error code will be returned in the
+     * **err** field in **Callback**.
+     *
+     * @syscap SystemCapability.Communication.NetStack
+     * @stagemodelonly
+     * @since 26.1.0 dynamic&static
+     */
+    responseCode: ResponseCode | int;
+
+    /**
+     * All headers in the response from the server.
+     *
+     * @syscap SystemCapability.Communication.NetStack
+     * @stagemodelonly
+     * @since 26.1.0 dynamic&static
+     */
+    header: Record<string, string>;
   }
 
   /**

@@ -152,6 +152,28 @@ impl CallbackWrapper {
         callback.on_headers_receive(ret);
     }
 
+    fn on_metadata_receive(
+        &mut self,
+        response_code: u32,
+        headers_conversion: Vec<String>,
+    ) {
+        let Some(callback) = self.inner.as_mut() else {
+            return;
+        };
+        let mut ret = HashMap::new();
+        let mut headers_iter = headers_conversion.into_iter();
+        loop {
+            if let Some(key) = headers_iter.next() {
+                if let Some(value) = headers_iter.next() {
+                    ret.insert(key.to_lowercase(), value);
+                    continue;
+                }
+            }
+            break;
+        }
+        callback.on_metadata_receive(response_code, ret);
+    }
+
     fn create_new_task(
         &mut self,
         mut callback: Box<dyn RequestCallback>,
@@ -484,6 +506,11 @@ pub(crate) mod ffi {
             self: &mut CallbackWrapper,
             headers: Vec<String>,
         );
+        unsafe fn on_metadata_receive(
+            self: &mut CallbackWrapper,
+            response_code: u32,
+            headers: Vec<String>,
+        );
         unsafe fn on_header_receive(
             self: &mut CallbackWrapper,
             header: String,
@@ -590,6 +617,7 @@ pub(crate) mod ffi {
         fn OffProgress(self: Pin<&mut HttpClientTask>) -> bool;
         fn OffHeaderReceive(self: Pin<&mut HttpClientTask>) -> bool;
         fn OffHeadersReceive(self: Pin<&mut HttpClientTask>) -> bool;
+        fn OffMetadataReceive(self: Pin<&mut HttpClientTask>) -> bool;
         fn SetIsHeaderOnce(self: Pin<&mut HttpClientTask>, isOnce: bool);
         fn SetIsHeadersOnce(self: Pin<&mut HttpClientTask>, isOnce: bool);
         fn SetIsRequestInStream(self: Pin<&mut HttpClientTask>, isRequestInStream: bool);

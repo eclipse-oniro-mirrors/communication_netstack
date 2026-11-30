@@ -134,6 +134,8 @@ void HttpModuleExports::DefineHttpRequestClass(napi_env env, napi_value exports)
         DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_ON, HttpRequest::On),
         DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_ONCE, HttpRequest::Once),
         DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_OFF, HttpRequest::Off),
+        DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_ON_METADATA_RECEIVE, HttpRequest::OnMetadataReceive),
+        DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_OFF_METADATA_RECEIVE, HttpRequest::OffMetadataReceive),
         DECLARE_NAPI_WRITABLE_FUNCTION(HttpRequest::FUNCTION_ENABLE_AUTO_COOKIE, HttpRequest::EnableAutoCookie),
     };
     ModuleTemplate::DefineClass(env, exports, properties, INTERFACE_HTTP_REQUEST);
@@ -467,6 +469,50 @@ napi_value HttpModuleExports::HttpRequest::Off(napi_env env, napi_callback_info 
     ModuleTemplate::OffManagerWrapper(
         env, info, {ON_HEADERS_RECEIVE, ON_DATA_RECEIVE, ON_DATA_END, ON_DATA_RECEIVE_PROGRESS, ON_DATA_SEND_PROGRESS});
     return ModuleTemplate::OffManagerWrapper(env, info, {ON_HEADER_RECEIVE});
+}
+
+namespace {
+napi_value MetadataReceiveListener(napi_env env, napi_callback_info info, bool subscribe)
+{
+    napi_value thisVal = nullptr;
+    size_t paramsCount = MAX_PARAM_NUM;
+    napi_value params[MAX_PARAM_NUM] = {nullptr};
+    NAPI_CALL(env, napi_get_cb_info(env, info, &paramsCount, params, &thisVal, nullptr));
+
+    const bool hasCallback = paramsCount == 1 && NapiUtils::GetValueType(env, params[0]) == napi_function;
+    const bool noCallback =
+        paramsCount == 0 || (paramsCount == 1 && NapiUtils::GetValueType(env, params[0]) == napi_undefined);
+    if ((subscribe && !hasCallback) || (!subscribe && !hasCallback && !noCallback)) {
+        napi_throw_error(env, std::to_string(PARSE_ERROR_CODE).c_str(), PARSE_ERROR_MSG);
+        return NapiUtils::GetUndefined(env);
+    }
+
+    EventManagerWrapper *wrapper = nullptr;
+    auto status = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
+    if (status != napi_ok || wrapper == nullptr || wrapper->sharedManager == nullptr) {
+        NETSTACK_LOGE("get metadata event manager failed, napi_ret is %{public}d", status);
+        return NapiUtils::GetUndefined(env);
+    }
+    auto manager = wrapper->sharedManager;
+    if (subscribe) {
+        manager->AddListener(env, ON_METADATA_RECEIVE, params[0], false, false);
+    } else if (hasCallback) {
+        manager->DeleteListener(ON_METADATA_RECEIVE, params[0]);
+    } else {
+        manager->DeleteListener(ON_METADATA_RECEIVE);
+    }
+    return NapiUtils::GetUndefined(env);
+}
+} // namespace
+
+napi_value HttpModuleExports::HttpRequest::OnMetadataReceive(napi_env env, napi_callback_info info)
+{
+    return MetadataReceiveListener(env, info, true);
+}
+
+napi_value HttpModuleExports::HttpRequest::OffMetadataReceive(napi_env env, napi_callback_info info)
+{
+    return MetadataReceiveListener(env, info, false);
 }
 
 namespace {

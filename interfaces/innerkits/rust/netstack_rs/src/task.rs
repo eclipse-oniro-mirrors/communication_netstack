@@ -151,6 +151,12 @@ impl RequestTask {
         result
     }
 
+    pub fn off_metadata_receive(&mut self) ->bool {
+        let task = self.inner.lock().unwrap().clone();
+        let result = Self::pin_mut(&task).OffMetadataReceive();
+        result
+    }
+
     pub fn set_is_header_once(&mut self, is_once: bool) {
         let task = self.inner.lock().unwrap().clone();
         Self::pin_mut(&task).SetIsHeaderOnce(is_once);

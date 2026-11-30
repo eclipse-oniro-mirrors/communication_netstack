@@ -392,6 +392,8 @@ pub trait RequestCallback {
     fn on_header_receive(&mut self, header: String) {}
     /// Called when headers is received.
     fn on_headers_receive(&mut self, headers: HashMap<String, String>) {}
+    /// Called when response metadata is received.
+    fn on_metadata_receive(&mut self, response_code: u32, headers: HashMap<String, String>) {}
 }
 
 impl<C: RequestCallback> Default for Request<C> {

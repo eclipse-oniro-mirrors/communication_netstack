@@ -67,6 +67,26 @@ void OnRequestStyleCallback(const std::shared_ptr<HttpClientTask> &task, const s
     });
 }
 
+static void OnMetadataCallback(const std::shared_ptr<HttpClientTask> &task,
+                               const std::shared_ptr<CallbackWrapper> &shared)
+{
+    task->OnMetadataReceive([shared](const HttpClientRequest &, uint32_t responseCode,
+                                     std::map<std::string, std::string> headers) {
+        if (shared == nullptr) {
+            return;
+        }
+        rust::vec<rust::string> ret;
+        for (auto header : headers) {
+            if (header.first.empty() || header.second.empty()) {
+                continue;
+            }
+            ret.emplace_back(header.first);
+            ret.emplace_back(header.second);
+        }
+        shared->on_metadata_receive(responseCode, ret);
+    });
+}
+
 void OnCallback(const std::shared_ptr<HttpClientTask> &task, rust::Box<CallbackWrapper> callback)
 {
     if (task == nullptr) {
@@ -106,6 +126,7 @@ void OnCallback(const std::shared_ptr<HttpClientTask> &task, rust::Box<CallbackW
         }
         shared->on_headers_receive(ret);
     });
+    OnMetadataCallback(task, shared);
     task->OnHeaderReceive([shared](const HttpClientRequest &, const std::string &header) {
         if (shared == nullptr || header.empty()) {
             return;

@@ -949,4 +949,88 @@ HWTEST_F(HttpExecTest, SetHandoverInfoCallbackNull, TestSize.Level1)
     EXPECT_NE(info.find("HandoverNum:5"), std::string::npos);
 }
 #endif // HTTP_HANDOVER_FEATURE
+
+HWTEST_F(HttpExecTest, GetCurrentResponseHeaderBlock001, TestSize.Level1)
+{
+    const std::string single = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    EXPECT_EQ(HttpExec::GetCurrentResponseHeaderBlock(single), single);
+
+    const std::string multi =
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    const std::string second = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    EXPECT_EQ(HttpExec::GetCurrentResponseHeaderBlock(multi), second);
+
+    const std::string interim =
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    EXPECT_EQ(HttpExec::GetCurrentResponseHeaderBlock(interim), second);
+
+    const std::string withTrailer =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nX-Trailer: 1\r\n\r\n";
+    EXPECT_EQ(HttpExec::GetCurrentResponseHeaderBlock(withTrailer), "X-Trailer: 1\r\n\r\n");
+
+    EXPECT_TRUE(HttpExec::GetCurrentResponseHeaderBlock("HTTP/1.1 200 OK\r\n").empty());
+    EXPECT_TRUE(HttpExec::GetCurrentResponseHeaderBlock("").empty());
+}
+
+HWTEST_F(HttpExecTest, IsStatusLineBlock001, TestSize.Level1)
+{
+    EXPECT_TRUE(HttpExec::IsStatusLineBlock("HTTP/1.1 200 OK\r\n\r\n"));
+    EXPECT_TRUE(HttpExec::IsStatusLineBlock("HTTP/2 200\r\n\r\n"));
+    EXPECT_FALSE(HttpExec::IsStatusLineBlock("X-Trailer: 1\r\n\r\n"));
+    EXPECT_FALSE(HttpExec::IsStatusLineBlock("HTTP/xxx: 1\r\n\r\n"));
+    EXPECT_FALSE(HttpExec::IsStatusLineBlock(""));
+}
+
+HWTEST_F(HttpExecTest, GetLastMetadataResponseHeaderBlock001, TestSize.Level1)
+{
+    const std::string finalBlock = "HTTP/1.1 200 OK\r\nX-Final: yes\r\nSet-Cookie: final=1\r\n\r\n";
+    const std::string previousBlocks = "HTTP/1.1 103 Early Hints\r\nX-Interim: yes\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nX-Old: yes\r\nSet-Cookie: old=1\r\n\r\n";
+    EXPECT_EQ(HttpExec::GetLastMetadataResponseHeaderBlock(finalBlock), finalBlock);
+    EXPECT_EQ(HttpExec::GetLastMetadataResponseHeaderBlock(previousBlocks + finalBlock), finalBlock);
+    EXPECT_EQ(HttpExec::GetLastMetadataResponseHeaderBlock(
+        previousBlocks + finalBlock + "X-Trailer: ignored\r\n\r\n"), finalBlock);
+    EXPECT_EQ(HttpExec::GetLastMetadataResponseHeaderBlock(finalBlock + "X-Trailer: ignored\r\n"), finalBlock);
+    EXPECT_TRUE(HttpExec::GetLastMetadataResponseHeaderBlock(finalBlock + "HTTP/1.1 201 Created\r\n").empty());
+    EXPECT_TRUE(HttpExec::GetLastMetadataResponseHeaderBlock("X-Trailer: only\r\n\r\n").empty());
+    EXPECT_TRUE(HttpExec::GetLastMetadataResponseHeaderBlock("HTTP/1.1 200 OK\r\n").empty());
+    EXPECT_TRUE(HttpExec::GetLastMetadataResponseHeaderBlock("").empty());
+}
+
+HWTEST_F(HttpExecTest, IsAppVisibleResponseCode001, TestSize.Level1)
+{
+    EXPECT_FALSE(HttpExec::IsAppVisibleResponseCode(0));
+    EXPECT_FALSE(HttpExec::IsAppVisibleResponseCode(99));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(100));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(103));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(199));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(200));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(302));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(404));
+    EXPECT_TRUE(HttpExec::IsAppVisibleResponseCode(999));
+    EXPECT_FALSE(HttpExec::IsAppVisibleResponseCode(1000));
+}
+
+HWTEST_F(HttpExecTest, MakeMetadataHeaderWithSetCookie001, TestSize.Level1)
+{
+    HttpResponse response;
+    response.SetRawHeader(
+        "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/plain\r\n\r\n");
+    response.ParseHeaders();
+
+    auto header = HttpExec::MakeMetadataHeaderWithSetCookie(response);
+    EXPECT_EQ(header["content-type"], "text/plain");
+    EXPECT_EQ(header["set-cookie"], "a=1\r\nb=2");
+
+    auto manager = std::make_shared<EventManager>();
+    RequestContext context(nullptr, manager);
+    context.response.SetRawHeader(
+        "HTTP/1.1 200 OK\r\nSet-Cookie: legacy=1\r\nContent-Type: application/json\r\n\r\n");
+    context.response.ParseHeaders();
+    auto legacyHeader = HttpExec::MakeHeaderWithSetCookie(&context);
+    EXPECT_EQ(legacyHeader["content-type"], "application/json");
+    EXPECT_EQ(legacyHeader["set-cookie"], "legacy=1");
+    EXPECT_EQ(HttpExec::MakeMetadataHeaderWithSetCookie(response), header);
+    EXPECT_EQ(HttpExec::MakeHeaderWithSetCookie(&context), legacyHeader);
+}
 } // namespace

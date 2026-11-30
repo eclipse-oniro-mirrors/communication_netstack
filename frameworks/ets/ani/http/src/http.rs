@@ -949,6 +949,51 @@ pub(crate) fn off_headers_receive(
 }
 
 #[ani_rs::native]
+pub(crate) fn on_metadata_receive(
+    env: &AniEnv,
+    this: HttpRequest,
+    callback: AniFnObject,
+) -> Result<(), BusinessError> {
+    let task = unsafe { &mut (*(this.native_ptr as *mut Task)) };
+    match task.callback {
+        Some(ref mut task_callback) => {
+            task_callback.on_metadata_receive = Some(callback.into_global_callback(env).unwrap());
+        }
+        None => {
+            let mut new_task_callback = TaskCallback::new();
+            new_task_callback.on_metadata_receive = Some(callback.into_global_callback(env).unwrap());
+            task.callback = Some(new_task_callback);
+        }
+    }
+    Ok(())
+}
+
+#[ani_rs::native]
+pub(crate) fn off_metadata_receive(
+    this: HttpRequest,
+    _callback: Option<AniFnObject>,
+) -> Result<(), BusinessError> {
+    let task = unsafe { &mut (*(this.native_ptr as *mut Task)) };
+    match task.request_task {
+        Some(ref mut request_task) => {
+            request_task.off_metadata_receive();
+        }
+        None => {
+            // noting todo
+        }
+    }
+    match task.callback {
+        Some(ref mut task_callback) => {
+            task_callback.on_metadata_receive = None;
+        }
+        None => {
+            // noting todo
+        }
+    }
+    Ok(())
+}
+
+#[ani_rs::native]
 pub(crate) fn on_data_receive(
     env: &AniEnv,
     this: HttpRequest,
