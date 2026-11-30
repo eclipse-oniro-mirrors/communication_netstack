@@ -15,7 +15,8 @@
 
 #ifndef HTTP_INTERCEPTOR_TYPE_H
 #define HTTP_INTERCEPTOR_TYPE_H
-#include <cstdlib>
+#include <stdlib.h>
+#include <stdint.h>
 #include <curl/curl.h>
 #ifdef __cplusplus
 extern "C" {
@@ -117,6 +118,53 @@ typedef enum Http_ResponseCode {
     OH_HTTP_VERSION = 505
 } Http_ResponseCode;
 
+/**
+ * @brief Defines the TLS version of the connection, same values as the TlsVersion enum of @ohos.net.http.
+ *
+ * @since 26.2.0
+ */
+typedef enum OH_Http_TlsVersion {
+    /** Unknown or default TLS version. */
+    OH_HTTP_TLS_VERSION_DEFAULT = 0,
+    /** TLSv1.0 */
+    OH_HTTP_TLS_VERSION_1_0 = 4,
+    /** TLSv1.1 */
+    OH_HTTP_TLS_VERSION_1_1 = 5,
+    /** TLSv1.2 */
+    OH_HTTP_TLS_VERSION_1_2 = 6,
+    /** TLSv1.3 */
+    OH_HTTP_TLS_VERSION_1_3 = 7,
+} OH_Http_TlsVersion;
+
+/**
+ * @brief Defines the complete performance timing of an HTTP request, including the locally
+ *     measured response header/body/total durations.
+ *
+ * @since 26.2.0
+ */
+typedef struct OH_Http_PerformanceTimingInfo {
+    /** Time from request start to DNS resolution complete, in ms. */
+    double dnsTiming;
+    /** Time from request start to TCP connection complete, in ms. */
+    double tcpTiming;
+    /** Time from request start to TLS handshake complete, in ms. */
+    double tlsTiming;
+    /** Time from request start to the transfer about to begin, in ms. */
+    double firstSendTiming;
+    /** Time from request start to the first byte received, in ms. */
+    double firstReceiveTiming;
+    /** Time from request start to curl transfer complete, in ms. */
+    double totalFinishTiming;
+    /** Time taken by all redirection steps, in ms. */
+    double redirectTiming;
+    /** Time from request start to response header complete, in ms. Local measurement. */
+    double responseHeaderTiming;
+    /** Time from request start to response body complete, in ms. Local measurement. */
+    double responseBodyTiming;
+    /** Time from request start to the response interceptor snapshot point, in ms. */
+    double totalTiming;
+} OH_Http_PerformanceTimingInfo;
+
 typedef struct Http_PerformanceTiming {
     /** The total time in milliseconds for the HTTP transfer, including name resolving, TCP connect etc. */
     double dnsTiming;
@@ -137,7 +185,7 @@ typedef struct Http_PerformanceTiming {
 /**
  * @brief HTTP header list, alias of libcurl's <tt>curl_slist</tt>.
  */
-typedef curl_slist OH_Http_Interceptor_Headers;
+typedef struct curl_slist OH_Http_Interceptor_Headers;
 
 /**
  * @brief Buffer.
@@ -173,6 +221,37 @@ typedef struct OH_Http_Interceptor_Response {
     /** The time taken of various stages of HTTP request, see {@link Http_PerformanceTiming}. */
     Http_PerformanceTiming performanceTiming;
 } OH_Http_Interceptor_Response;
+
+/**
+ * @brief Defines the extra connection information of an HTTP response, same fields as
+ *        the connectionExtraInfo of @ohos.net.http HttpResponse.
+ *
+ * @since 26.2.0
+ */
+typedef struct OH_Http_ConnectionExtraInfo {
+    /** Network protocol name, such as "HTTP/1.1", "HTTP/2", "HTTP/3", or "Unknown/Non-HTTP". */
+    char networkProtocolName[32];
+    /** TLS version. OH_HTTP_TLS_VERSION_DEFAULT for plain HTTP. */
+    int32_t tlsVersion;
+    /** IANA standard name of the negotiated cipher suite. Empty for plain HTTP. */
+    char cipherSuite[64];
+    /** Local IP address. Empty string if unavailable. IPv4 or IPv6. */
+    char localAddress[48];
+    /** Remote IP address. Empty string if unavailable. May be proxy address. */
+    char remoteAddress[48];
+    /** Local port, -1 if unavailable. */
+    int32_t localPort;
+    /** Remote port, -1 if unavailable. */
+    int32_t remotePort;
+    /** Whether the connection is reused, 1 for true and 0 for false. */
+    int32_t isReusedConnection;
+    /** Whether a proxy is used for the connection, 1 for true and 0 for false. */
+    int32_t isProxyConnection;
+    /** Whether the response is hit from cache, 1 for true and 0 for false. */
+    int32_t isCacheHit;
+    /** The redirect count of the request. */
+    int32_t redirectCount;
+} OH_Http_ConnectionExtraInfo;
 
 /**
  * @brief Defines interceptor stage

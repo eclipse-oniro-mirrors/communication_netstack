@@ -17,8 +17,8 @@
 #include "request_tracer.h"
 #include "trace_events.h"
 #include <unistd.h>
-#ifdef HTTP_MULTIPATH_CERT_ENABLE
 #include <openssl/ssl.h>
+#ifdef HTTP_MULTIPATH_CERT_ENABLE
 #include "cert_chain_verify_helper.h"
 #endif
 #ifdef HTTP_ONLY_VERIFY_ROOT_CA_ENABLE
@@ -29,9 +29,12 @@
 #include <openssl/sha.h>
 #include <openssl/x509.h>
 #endif
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include "http_client.h"
 #include "http_client_constant.h"
 #include "http_client_time.h"
@@ -40,6 +43,9 @@
 #include "netstack_common_utils.h"
 #include "netstack_log.h"
 #include "timing.h"
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+#include "http_interceptor_snapshot.h"
+#endif
 #if HAS_NETMANAGER_BASE
 #include "http_client_network_message.h"
 #include "netsys_client.h"
@@ -82,6 +88,291 @@ static constexpr const int SSL_CTX_EX_DATA_REQUEST_CONTEXT_INDEX = 1;
 #endif
 
 std::atomic<uint32_t> HttpClientTask::nextTaskId_(0);
+
+[[maybe_unused]] static TlsVersion ConvertTlsVersionFromOpenSSL(const std::string &tlsVersion);
+
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+namespace {
+constexpr double MICROSECONDS_PER_MILLISECOND = 1000.0;
+
+static_assert(static_cast<int32_t>(TlsVersion::DEFAULT) == OH_HTTP_TLS_VERSION_DEFAULT);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_0) == OH_HTTP_TLS_VERSION_1_0);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_1) == OH_HTTP_TLS_VERSION_1_1);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_2) == OH_HTTP_TLS_VERSION_1_2);
+static_assert(static_cast<int32_t>(TlsVersion::TLSv1_3) == OH_HTTP_TLS_VERSION_1_3);
+
+struct HttpTlsInfo {
+    int32_t tlsVersion = OH_HTTP_TLS_VERSION_DEFAULT;
+    char cipherSuite[64] = {};
+};
+
+struct HttpTimingState {
+    int64_t startUs = 0;
+    int64_t headerUs = 0;
+    int64_t bodyUs = 0;
+    int64_t totalUs = 0;
+    HttpTlsInfo tlsInfo {};
+};
+
+std::mutex g_httpTimingMutex;
+std::unordered_map<unsigned int, HttpTimingState> g_httpTimingMap;
+std::atomic<size_t> g_httpTimingTaskCount { 0 };
+
+int64_t GetNowUs()
+{
+    return static_cast<int64_t>(Timing::TimeUtils::GetNowTimeMicroseconds());
+}
+
+double ToMilliseconds(int64_t startUs, int64_t endUs)
+{
+    if (startUs <= 0 || endUs < startUs) {
+        return 0.0;
+    }
+    return static_cast<double>(endUs - startUs) / MICROSECONDS_PER_MILLISECOND;
+}
+
+void StartTaskTiming(unsigned int taskId)
+{
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    HttpTimingState state;
+    state.startUs = GetNowUs();
+    auto result = g_httpTimingMap.insert_or_assign(taskId, state);
+    if (result.second) {
+        g_httpTimingTaskCount.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void UpdateBodyTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    if (iter != g_httpTimingMap.end()) {
+        iter->second.bodyUs = GetNowUs();
+    }
+}
+
+void UpdateTotalTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    if (iter != g_httpTimingMap.end()) {
+        iter->second.totalUs = GetNowUs();
+    }
+}
+
+HttpTimingState GetTaskTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    if (iter == g_httpTimingMap.end()) {
+        return {};
+    }
+    return iter->second;
+}
+
+bool HasTaskTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    return iter != g_httpTimingMap.end() && iter->second.startUs > 0;
+}
+
+void EraseTaskTiming(unsigned int taskId)
+{
+    if (g_httpTimingTaskCount.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    if (g_httpTimingMap.erase(taskId) > 0) {
+        g_httpTimingTaskCount.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+void CopyCString(char *dst, size_t dstSize, const char *src)
+{
+    if (dst == nullptr || dstSize == 0) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dstSize) {
+        len = dstSize - 1;
+    }
+    if (memcpy_s(dst, dstSize, src, len) != EOK) {
+        dst[0] = '\0';
+        return;
+    }
+    dst[len] = '\0';
+}
+
+HttpTlsInfo GetHttpTlsInfo(CURL *handle)
+{
+    HttpTlsInfo info;
+    // Use the current transfer's scheme, not the original URL: redirects may
+    // change it, and a plain HTTP request can itself use an HTTPS proxy.
+    char *scheme = nullptr;
+    if (handle == nullptr || curl_easy_getinfo(handle, CURLINFO_SCHEME, &scheme) != CURLE_OK ||
+        scheme == nullptr || CommonUtils::ToLower(scheme) != "https") {
+        return info;
+    }
+
+    const struct curl_tlssessioninfo *tlsInfo = nullptr;
+    if (curl_easy_getinfo(handle, CURLINFO_TLS_SSL_PTR, &tlsInfo) != CURLE_OK || tlsInfo == nullptr ||
+        tlsInfo->internals == nullptr) {
+        return info;
+    }
+    if (tlsInfo->backend != CURLSSLBACKEND_OPENSSL) {
+        NETSTACK_LOGD("Unsupported SSL backend for connection info: %{public}d", tlsInfo->backend);
+        return info;
+    }
+
+    SSL *ssl = static_cast<SSL *>(tlsInfo->internals);
+    const char *version = SSL_get_version(ssl);
+    if (version != nullptr) {
+        info.tlsVersion = static_cast<int32_t>(ConvertTlsVersionFromOpenSSL(version));
+    }
+    const char *cipher = SSL_get_cipher(ssl);
+    if (cipher != nullptr) {
+        auto cipherSuite = GetCipherSuiteFromInnerName(cipher);
+        auto standardName = GetStandardNameFromCipherSuite(cipherSuite);
+        CopyCString(info.cipherSuite, sizeof(info.cipherSuite), standardName.c_str());
+    }
+    return info;
+}
+
+void UpdateHeaderTiming(unsigned int taskId, CURL *handle)
+{
+    if (!HasTaskTiming(taskId)) {
+        return;
+    }
+    int64_t headerUs = GetNowUs();
+    // Capture while curl still owns the connection. Only retain value copies,
+    // never SSL pointers, and do not hold the state mutex while querying curl.
+    auto tlsInfo = GetHttpTlsInfo(handle);
+    std::lock_guard<std::mutex> lock(g_httpTimingMutex);
+    auto iter = g_httpTimingMap.find(taskId);
+    if (iter != g_httpTimingMap.end()) {
+        iter->second.headerUs = headerUs;
+        // Replace for every response, including redirects/CONNECT responses.
+        // In particular, HTTPS -> HTTP must clear the preceding TLS values.
+        iter->second.tlsInfo = tlsInfo;
+    }
+}
+
+std::string GetHttpVersionName(CURL *handle)
+{
+    long httpVersion = CURL_HTTP_VERSION_NONE;
+    if (handle == nullptr || curl_easy_getinfo(handle, CURLINFO_HTTP_VERSION, &httpVersion) != CURLE_OK) {
+        return "Unknown/Non-HTTP";
+    }
+    switch (httpVersion) {
+        case CURL_HTTP_VERSION_1_0:
+            return "HTTP/1.0";
+        case CURL_HTTP_VERSION_1_1:
+            return "HTTP/1.1";
+        case CURL_HTTP_VERSION_2_0:
+            return "HTTP/2";
+        case CURL_HTTP_VERSION_2TLS:
+            return "HTTP/2 over TLS";
+        case CURL_HTTP_VERSION_3:
+            return "HTTP/3";
+        default:
+            return "Unknown/Non-HTTP";
+    }
+}
+
+bool DumpHttpConnectionInfo(CURL *handle, OH_Http_ConnectionExtraInfo &info)
+{
+    info = {};
+    info.localPort = -1;
+    info.remotePort = -1;
+    if (handle == nullptr) {
+        return false;
+    }
+
+    char *localIp = nullptr;
+    if (curl_easy_getinfo(handle, CURLINFO_LOCAL_IP, &localIp) == CURLE_OK) {
+        CopyCString(info.localAddress, sizeof(info.localAddress), localIp);
+    }
+    char *remoteIp = nullptr;
+    if (curl_easy_getinfo(handle, CURLINFO_PRIMARY_IP, &remoteIp) == CURLE_OK) {
+        CopyCString(info.remoteAddress, sizeof(info.remoteAddress), remoteIp);
+    }
+
+    long localPort = 0;
+    if (curl_easy_getinfo(handle, CURLINFO_LOCAL_PORT, &localPort) == CURLE_OK && localPort > 0) {
+        info.localPort = static_cast<int32_t>(localPort);
+    }
+    long remotePort = 0;
+    if (curl_easy_getinfo(handle, CURLINFO_PRIMARY_PORT, &remotePort) == CURLE_OK && remotePort > 0) {
+        info.remotePort = static_cast<int32_t>(remotePort);
+    }
+
+    long redirectCount = 0;
+    if (curl_easy_getinfo(handle, CURLINFO_REDIRECT_COUNT, &redirectCount) == CURLE_OK) {
+        info.redirectCount = static_cast<int32_t>(redirectCount);
+    }
+    long usedProxy = 0;
+    if (curl_easy_getinfo(handle, CURLINFO_USED_PROXY, &usedProxy) == CURLE_OK) {
+        info.isProxyConnection = usedProxy > 0 ? 1 : 0;
+    }
+    long numConnects = -1;
+    if (curl_easy_getinfo(handle, CURLINFO_NUM_CONNECTS, &numConnects) == CURLE_OK) {
+        info.isReusedConnection = numConnects == 0 ? 1 : 0;
+    }
+    info.isCacheHit = 0;
+    CopyCString(info.networkProtocolName, sizeof(info.networkProtocolName), GetHttpVersionName(handle).c_str());
+    return true;
+}
+
+void RegisterHttpInterceptorSnapshot(unsigned int taskId, CURL *handle, const OH_Http_Interceptor_Response *response)
+{
+    OHOS::NetStack::HttpInterceptor::HttpInterceptorSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.hasTiming = true;
+    const auto &performanceInfo = response->performanceTiming;
+    snapshot.timing.dnsTiming = performanceInfo.dnsTiming;
+    snapshot.timing.tcpTiming = performanceInfo.tcpTiming;
+    snapshot.timing.tlsTiming = performanceInfo.tlsTiming;
+    snapshot.timing.firstSendTiming = performanceInfo.firstSendTiming;
+    snapshot.timing.firstReceiveTiming = performanceInfo.firstReceiveTiming;
+    snapshot.timing.totalFinishTiming = performanceInfo.totalFinishTiming;
+    snapshot.timing.redirectTiming = performanceInfo.redirectTiming;
+
+    auto timing = GetTaskTiming(taskId);
+    int64_t totalUs = timing.totalUs != 0 ? timing.totalUs : GetNowUs();
+    int64_t headerUs = timing.headerUs != 0 ? timing.headerUs : totalUs;
+    int64_t bodyUs = timing.bodyUs != 0 ? timing.bodyUs : headerUs;
+    snapshot.timing.responseHeaderTiming = ToMilliseconds(timing.startUs, headerUs);
+    snapshot.timing.responseBodyTiming = ToMilliseconds(timing.startUs, bodyUs);
+    snapshot.timing.totalTiming = ToMilliseconds(timing.startUs, totalUs);
+    snapshot.hasConnectionInfo = DumpHttpConnectionInfo(handle, snapshot.connection);
+    snapshot.connection.tlsVersion = timing.tlsInfo.tlsVersion;
+    CopyCString(snapshot.connection.cipherSuite, sizeof(snapshot.connection.cipherSuite), timing.tlsInfo.cipherSuite);
+
+    OHOS::NetStack::HttpInterceptor::HttpInterceptorSnapshotStore::SetSnapshot(response, snapshot);
+    NETSTACK_LOGD("Register interceptor snapshot taskId=%{public}d hasConnectionInfo=%{public}d",
+        taskId, static_cast<int32_t>(snapshot.hasConnectionInfo));
+}
+} // namespace
+#endif
 
 [[maybe_unused]] static TlsVersion ConvertTlsVersionFromOpenSSL(const std::string &tlsVersion)
 {
@@ -187,6 +478,9 @@ HttpClientTask::HttpClientTask(const HttpClientRequest &request, TaskType type, 
 HttpClientTask::~HttpClientTask()
 {
     NETSTACK_LOGD("Destroy: taskId_=%{public}d", taskId_);
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+    EraseTaskTiming(taskId_);
+#endif
     if (curlHeaderList_ != nullptr) {
         curl_slist_free_all(curlHeaderList_);
         curlHeaderList_ = nullptr;
@@ -1289,6 +1583,12 @@ bool HttpClientTask::Start()
         return false;
     }
 
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+    if (OHOS::NetStack::HttpInterceptor::HttpInterceptorMgr::GetInstance().HasEnabledResponseInterceptor()) {
+        StartTaskTiming(taskId_);
+    }
+#endif
+
     if (!CommonUtils::HasInternetPermission()) {
         NETSTACK_LOGE("Don't Has Internet Permission()");
         error_.SetErrorCode(HttpErrorCode::HTTP_PERMISSION_DENIED_CODE);
@@ -1478,6 +1778,9 @@ size_t HttpClientTask::DataReceiveCallback(const void *data, size_t size, size_t
         NETSTACK_LOGD("canceled");
         return 0;
     }
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+    UpdateBodyTiming(task->taskId_);
+#endif
     if (task->onDataReceive_) {
         HttpClientRequest request = task->request_;
         task->onDataReceive_(request, static_cast<const uint8_t *>(data), size * memBytes);
@@ -1532,6 +1835,11 @@ size_t HttpClientTask::HeaderReceiveCallback(const void *data, size_t size, size
     }
 
     task->response_.AppendHeader(static_cast<const char *>(data), size * memBytes);
+#if ENABLE_HTTP_GLOBAL_INTERCEPT
+    if (CommonUtils::EndsWith(task->response_.GetRawHeader(), HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR)) {
+        UpdateHeaderTiming(task->taskId_, task->curlHandle_);
+    }
+#endif
     if (!task->canceled_ && task->onHeaderReceive_ && !task->response_.GetRawHeader().empty()) {
         task->onHeaderReceive_(task->request_, task->response_.GetRawHeader());
         if (task->IsHeaderOnce()) {
@@ -1864,6 +2172,7 @@ bool HttpClientTask::ProcessResponseCoreLogic()
     auto ret = ProcessResponseCode();
 
 #if ENABLE_HTTP_GLOBAL_INTERCEPT
+    UpdateTotalTiming(taskId_);
     if (!GlobalResponseInterceptorCheck()) {
         NETSTACK_LOGI("GlobalResponseInterceptorCheck fail taskId = %{public}d", taskId_);
     }
@@ -2650,6 +2959,8 @@ bool HttpClientTask::ConvertResponseContextToInterceptorResp(std::shared_ptr<OH_
         .totalFinishTiming = performanceInfo.totalTiming,
         .redirectTiming = performanceInfo.redirectTiming,
     };
+
+    RegisterHttpInterceptorSnapshot(taskId_, curlHandle_, resp.get());
     return true;
 }
 

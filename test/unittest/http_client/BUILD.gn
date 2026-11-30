@@ -95,7 +95,67 @@ ohos_unittest("http_client_unittest") {
   subsystem_name = "communication"
 }
 
+if (defined(global_parts_info) &&
+    defined(global_parts_info.communication_netmanager_base) &&
+    global_parts_info.communication_netmanager_base) {
+  # This executable includes http_client_task.cpp to test file-local helpers.
+  # Keep its fault-injection stubs isolated from the existing test executable.
+  ohos_unittest("http_client_task_snapshot_unittest") {
+    sanitize = {
+      cfi = true
+      cfi_cross_dso = true
+      debug = false
+    }
+    branch_protector_ret = "pac_ret"
+    module_out_path = "netstack/netstack/http_client_task_snapshot_unittest"
+    # Access private task entry points only when compiling this test executable.
+    cflags_cc = [ "-fno-access-control" ]
+    # Keep test stubs in this executable without token-renaming macros.
+    ldflags = [
+      "-Wl,--wrap=_ZN4OHOS8NetStack11CommonUtils21HasInternetPermissionEv",
+      "-Wl,--wrap=_ZN4OHOS8NetStack6Timing9TimeUtils22GetNowTimeMicrosecondsEv",
+      "-Wl,--wrap=SSL_get_current_cipher",
+      "-Wl,--wrap=SSL_CIPHER_get_name",
+      "-Wl,--wrap=memcpy_s",
+      "-Wl,--wrap=curl_easy_getinfo",
+      "-Wl,--wrap=SSL_get_version",
+    ]
+    sources = [ "HttpClientTaskSnapshotTest.cpp" ]
+    include_dirs = utils_include + [
+      "$NETSTACK_DIR/frameworks/native/http/http_client",
+      "$NETSTACK_DIR/utils/http_over_curl/include",
+    ]
+    defines = [ "ENABLE_HTTP_GLOBAL_INTERCEPT=1" ]
+    deps = [
+      "$NETSTACK_INNERKITS_DIR/http_client:http_client",
+      "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor_http",
+      "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor_snapshot",
+      "$NETSTACK_DIR/utils:stack_utils_common",
+      "$NETSTACK_DIR/utils/napi_utils:napi_utils",
+    ]
+    if (product_name != "ohos-sdk") {
+      deps += [ "$NETSTACK_DIR/interfaces/innerkits/net_ssl:net_ssl" ]
+    }
+    external_deps = common_external_deps + [
+      "cJSON:cjson",
+      "curl:curl_shared",
+      "netmanager_base:net_conn_manager_if",
+      "netmanager_base:net_security_config_if",
+      "netmanager_base:netsys_client",
+      "openssl:libcrypto_shared",
+      "openssl:libssl_shared",
+    ]
+    part_name = "netstack"
+    subsystem_name = "communication"
+  }
+}
+
 group("unittest") {
   testonly = true
   deps = [ ":http_client_unittest" ]
+  if (defined(global_parts_info) &&
+      defined(global_parts_info.communication_netmanager_base) &&
+      global_parts_info.communication_netmanager_base) {
+    deps += [ ":http_client_task_snapshot_unittest" ]
+  }
 }

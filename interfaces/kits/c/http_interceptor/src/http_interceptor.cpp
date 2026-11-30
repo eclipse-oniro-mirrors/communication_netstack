@@ -14,6 +14,7 @@
  */
 #include "http_interceptor.h"
 #include "http_interceptor_mgr.h"
+#include "http_interceptor_snapshot.h"
 #include "netstack_common_utils.h"
 #include <cstddef>
 #include <cstdint>
@@ -78,4 +79,16 @@ int32_t OH_Http_StopAllInterceptors(int32_t groupId)
         return OH_HTTP_PERMISSION_DENIED;
     }
     return OHOS::NetStack::HttpInterceptor::HttpInterceptorMgr::GetInstance().SetAllInterceptorEnabled(groupId, 0);
+}
+
+int32_t OH_Http_GetResponsePerformanceTimingInfo(const struct OH_Http_Interceptor_Response *response,
+                                                 OH_Http_PerformanceTimingInfo *timingInfo)
+{
+    return OHOS::NetStack::HttpInterceptor::HttpInterceptorSnapshotStore::GetTiming(response, timingInfo);
+}
+
+int32_t OH_Http_GetResponseConnectionExtraInfo(const struct OH_Http_Interceptor_Response *response,
+                                               OH_Http_ConnectionExtraInfo *info)
+{
+    return OHOS::NetStack::HttpInterceptor::HttpInterceptorSnapshotStore::GetConnection(response, info);
 }

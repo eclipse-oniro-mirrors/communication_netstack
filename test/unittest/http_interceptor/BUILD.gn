@@ -39,13 +39,17 @@ ohos_unittest("http_interceptor_unittest") {
 
   module_out_path = "netstack/netstack/http_interceptor_unittest"
 
-  include_dirs = [ "$NETSTACK_DIR/interfaces/kits/c/http_interceptor/include" ]
+  include_dirs = [
+    "$NETSTACK_DIR/interfaces/kits/c/http_interceptor/include",
+    "$NETSTACK_DIR/interfaces/innerkits/http_interceptor/include",
+  ]
   include_dirs += utils_include
 
   deps = [
     "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor",
+    "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor_snapshot",
     "$NETSTACK_DIR/interfaces/kits/c/http_interceptor:http_interceptor_ndk",
-    "$NETSTACK_DIR/utils/napi_utils:napi_utils",    
+    "$NETSTACK_DIR/utils/napi_utils:napi_utils",
   ]
 
   external_deps = common_external_deps

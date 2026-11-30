@@ -69,6 +69,7 @@ http_interceptor_common_sources = [
 ]
 
 http_interceptor_common_deps = [
+  ":http_interceptor_snapshot",
   "$NETSTACK_DIR/utils:stack_utils_common",
   "$NETSTACK_DIR/utils/napi_utils:napi_utils",
 ]
@@ -79,6 +80,28 @@ http_interceptor_common_external_deps = [
   "libuv:uv",
   "node:node_header_notice",
 ]
+
+ohos_shared_library("http_interceptor_snapshot") {
+  sanitize = http_interceptor_common_sanitize
+  branch_protector_ret = "pac_ret"
+
+  sources = [ "$NETSTACK_NATIVE_ROOT/http_interceptor/http_interceptor_snapshot.cpp" ]
+  cflags = http_interceptor_common_cflags
+  cflags_cc = http_interceptor_common_cflags_cc + [
+    "-fno-exceptions",
+    "-fno-rtti",
+  ]
+  ldflags = http_interceptor_common_ldflags
+
+  version_script = "libhttp_interceptor_snapshot.map"
+  public_configs = [ ":http_interceptor_common_config" ]
+
+  external_deps = [ "curl:curl_shared" ]
+
+  innerapi_tags = [ "platformsdk" ]
+  part_name = "netstack"
+  subsystem_name = "communication"
+}
 
 ohos_shared_library("http_interceptor") {
   sanitize = http_interceptor_common_sanitize

@@ -22,6 +22,8 @@
     OH_Http_RemoveAllInterceptors;
     OH_Http_StartAllInterceptors;
     OH_Http_StopAllInterceptors;
+    OH_Http_GetResponseConnectionExtraInfo;
+    OH_Http_GetResponsePerformanceTimingInfo;
   local:
     *;
 };

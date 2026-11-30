@@ -22,5 +22,13 @@
     {
         "first_introduced": "26.0.0",
         "name": "OH_Http_AddWritableInterceptor"
+    },
+    {
+        "first_introduced": "26.2.0",
+        "name": "OH_Http_GetResponsePerformanceTimingInfo"
+    },
+    {
+        "first_introduced": "26.2.0",
+        "name": "OH_Http_GetResponseConnectionExtraInfo"
     }
 ]
