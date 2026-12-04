@@ -1068,6 +1068,19 @@ HWTEST_F(HttpClientRequestTest, SetPinnedPubkeyTest002, TestSize.Level1)
     EXPECT_EQ(req.GetPinnedPubkey(), std::string("sha256//") + std::string(44, 'A'));
 }
 
+HWTEST_F(HttpClientRequestTest, EnableCertRevocationCheckTest001, TestSize.Level1)
+{
+    HttpClientRequest req;
+    EXPECT_FALSE(req.GetEnableCertRevocationCheck());
+    req.SetEnableCertRevocationCheck(true);
+    EXPECT_TRUE(req.GetEnableCertRevocationCheck());
+    HttpClientRequest copy = req;
+    EXPECT_TRUE(copy.GetEnableCertRevocationCheck());
+    req.SetEnableCertRevocationCheck(false);
+    EXPECT_FALSE(req.GetEnableCertRevocationCheck());
+    EXPECT_TRUE(copy.GetEnableCertRevocationCheck());
+}
+
 HWTEST_F(HttpClientRequestTest, SetQueryParamsTest001, TestSize.Level1)
 {
     HttpClientRequest req;

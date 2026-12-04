@@ -38,6 +38,9 @@ struct HttpHandoverInfo;
 #if ENABLE_HTTP_GLOBAL_INTERCEPT
 #include "http_interceptor_mgr.h"
 #endif
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+typedef struct x509_store_ctx_st X509_STORE_CTX;
+#endif
 #include "refbase.h"
 struct cJSON;
 namespace OHOS {
@@ -399,6 +402,15 @@ private:
      * @return Returns CURLM_OK if the set options are set successfully, error code otherwise.
      */
     CURLcode SslCtxFunction(CURL *curl, void *sslCtx);
+
+    bool ShouldCheckCertRevocation() const;
+    bool SetCertRevocationOptions(CURL *curl);
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+    static int CertRevocationVerifyCallback(int preverifyOk, X509_STORE_CTX *ctx);
+#ifdef HTTP_MULTIPATH_CERT_ENABLE
+    static int CertRevocationMultiCandidateCallback(X509_STORE_CTX *ctx, void *context);
+#endif
+#endif
 
     /**
      * Loads the CA certificate paths and the CA data into the SSL context.
