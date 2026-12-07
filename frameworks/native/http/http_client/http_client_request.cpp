@@ -47,6 +47,7 @@ HttpClientRequest::HttpClientRequest()
       usingCache_(false),
       dataType_(HttpDataType::NO_DATA_TYPE),
       maxRedirects_(HTTP_DEFAULT_MAX_REDIRECTS),
+      followRedirectPostToGet_(false),
       reuseConnections_(true),
       inactivityMs_(0),
       bodyOrQueryConfigured_(false),
@@ -108,6 +109,26 @@ void HttpClientRequest::SetTimeout(unsigned int timeout)
 void HttpClientRequest::SetConnectTimeout(unsigned int timeout)
 {
     connectTimeout_ = timeout;
+}
+
+void HttpClientRequest::SetLowSpeedLimit(uint32_t limit)
+{
+    lowSpeedLimit_ = std::min(limit, static_cast<uint32_t>(INT32_MAX));
+}
+
+void HttpClientRequest::SetLowSpeedTime(uint32_t time)
+{
+    lowSpeedTime_ = std::min(time, static_cast<uint32_t>(INT32_MAX));
+}
+
+uint32_t HttpClientRequest::GetLowSpeedLimit() const
+{
+    return lowSpeedLimit_;
+}
+
+uint32_t HttpClientRequest::GetLowSpeedTime() const
+{
+    return lowSpeedTime_;
 }
 
 void HttpClientRequest::SetHttpProtocol(HttpProtocol protocol)
@@ -495,6 +516,16 @@ uint32_t HttpClientRequest::GetMaxRedirects() const
     return maxRedirects_;
 }
 
+void HttpClientRequest::SetFollowRedirectPostToGet(bool followRedirectPostToGet)
+{
+    followRedirectPostToGet_ = followRedirectPostToGet;
+}
+
+bool HttpClientRequest::GetFollowRedirectPostToGet() const
+{
+    return followRedirectPostToGet_;
+}
+
 void HttpClientRequest::SetSniHostName(const std::string &sniHostName)
 {
     sniHostName_ = sniHostName;
@@ -503,6 +534,16 @@ void HttpClientRequest::SetSniHostName(const std::string &sniHostName)
 const std::string &HttpClientRequest::GetSniHostName() const
 {
     return sniHostName_;
+}
+
+void HttpClientRequest::SetSslServerHostnameVerification(bool sslServerHostnameVerification)
+{
+    sslServerHostnameVerification_ = sslServerHostnameVerification;
+}
+
+bool HttpClientRequest::GetSslServerHostnameVerification() const
+{
+    return sslServerHostnameVerification_;
 }
 
 void HttpClientRequest::SetReuseConnections(bool reuseConnections)

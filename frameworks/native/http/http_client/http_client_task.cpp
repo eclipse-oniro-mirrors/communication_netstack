@@ -33,6 +33,7 @@
 #include <iostream>
 #include <sstream>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include "http_client.h"
@@ -149,6 +150,8 @@ static constexpr const uint32_t MIN_NON_SYSTEM_NETID = 100;
 static constexpr const uint32_t DUAL_NETWORK_BOOT_COUNT = 2;
 static constexpr const uint32_t SINGLE_CELLULAR_NETWORK_COUNT = 1;
 static constexpr const uint32_t DEFAULT_MAX_REDIRECTS = 30;
+static constexpr uint64_t MILLISECONDS_PER_SECOND = 1000;
+static constexpr uint64_t MAX_LOW_SPEED_TIME_SECONDS = INT32_MAX / MILLISECONDS_PER_SECOND;
 
 #ifdef HTTP_ONLY_VERIFY_ROOT_CA_ENABLE
 static constexpr const int SSL_CTX_EX_DATA_REQUEST_CONTEXT_INDEX = 1;
@@ -915,6 +918,11 @@ CURLcode HttpClientTask::VerifyRootCaSslCtxFunction(CURL *curl, void *sslCtx)
     return CURLE_OK;
 }
 
+long HttpClientTask::GetSslVerifyHostValue(const HttpClientRequest &request)
+{
+    return request.GetSslServerHostnameVerification() ? 2L : 0L;
+}
+
 bool HttpClientTask::SetSSLCertOption(CURL *handle)
 {
 #ifndef WINDOWS_PLATFORM
@@ -932,7 +940,7 @@ bool HttpClientTask::SetSSLCertOption(CURL *handle)
 #endif
     } else {
         NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_SSL_VERIFYPEER, 1L);
-        NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_SSL_VERIFYHOST, 2L);
+        NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_SSL_VERIFYHOST, GetSslVerifyHostValue(request_));
     }
 #else
     NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_CAINFO, nullptr);
@@ -1507,26 +1515,32 @@ bool HttpClientTask::SetTraceOptions(CURL *curl)
     return true;
 }
 
-bool HttpClientTask::SetCurlOptions()
+bool HttpClientTask::SetLowSpeedOption(CURL *handle)
 {
-    if (!SetHttpHeaders()) {
-        return false;
+    // LCOV_EXCL_START
+    uint32_t limit = request_.GetLowSpeedLimit();
+    uint32_t time = request_.GetLowSpeedTime();
+    if (limit > 0 && time > 0) {
+        uint64_t seconds = (static_cast<uint64_t>(time) + MILLISECONDS_PER_SECOND - 1) / MILLISECONDS_PER_SECOND;
+        // curl may multiply seconds by 1000 using 32-bit arithmetic.
+        seconds = std::min(seconds, MAX_LOW_SPEED_TIME_SECONDS);
+        NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_LOW_SPEED_LIMIT, static_cast<long>(limit));
+        NETSTACK_CURL_EASY_SET_OPTION(handle, CURLOPT_LOW_SPEED_TIME, static_cast<long>(seconds));
+    } else if (limit > 0 || time > 0) {
+        NETSTACK_LOGI("lowSpeedLimit and lowSpeedTime must both be greater than 0, low speed detection not enabled");
     }
-    if (!SetCurlMethod()) {
-        return false;
-    }
+    return true;
+    // LCOV_EXCL_STOP
+}
 
-    CacheProxy proxy(request_);
-    if (request_.GetUsingCache() && proxy.ReadResponseFromCache()) {
-        return false;
-    }
-    if (!SetCallbackFunctions()) {
-        return false;
-    }
-
+bool HttpClientTask::DoSetCurlOptions()
+{
     NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_FOLLOWLOCATION, 1L);
     if (request_.GetMaxRedirects() != DEFAULT_MAX_REDIRECTS) {
         NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_MAXREDIRS, static_cast<long>(request_.GetMaxRedirects()));
+    }
+    if (request_.GetFollowRedirectPostToGet()) {
+        NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_POSTREDIR, static_cast<long>(CURL_REDIR_GET_ALL));
     }
     if (!request_.GetSniHostName().empty()) {
         NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_SNI_HOSTNAME, request_.GetSniHostName().c_str());
@@ -1552,11 +1566,36 @@ bool HttpClientTask::SetCurlOptions()
     NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_NOSIGNAL, 1L);
 
     NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_HTTP_VERSION, GetHttpVersion(request_.GetHttpProtocol()));
+    return true;
+}
+
+bool HttpClientTask::SetCurlOptions()
+{
+    if (!SetHttpHeaders()) {
+        return false;
+    }
+    if (!SetCurlMethod()) {
+        return false;
+    }
+
+    CacheProxy proxy(request_);
+    if (request_.GetUsingCache() && proxy.ReadResponseFromCache()) {
+        return false;
+    }
+    if (!SetCallbackFunctions()) {
+        return false;
+    }
+    if (!DoSetCurlOptions()) {
+        return false;
+    }
 
     if (!SetRequestOption(curlHandle_)) {
         return false;
     }
     if (!SetOtherCurlOption(curlHandle_)) {
+        return false;
+    }
+    if (!SetLowSpeedOption(curlHandle_)) {
         return false;
     }
     if (!SetAuthOptions(curlHandle_)) {
@@ -1573,6 +1612,8 @@ bool HttpClientTask::SetCurlMethod()
         return false;
     }
 
+    bool isFollowRedirectPostToGet =
+        request_.GetFollowRedirectPostToGet() && method == HttpConstant::HTTP_METHOD_POST;
     if (method == HttpConstant::HTTP_METHOD_HEAD) {
         NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_NOBODY, 1L);
     }
@@ -1594,13 +1635,19 @@ bool HttpClientTask::SetCurlMethod()
             return false;
         }
     } else {
-        if (!method.empty()) {
+        // CURLOPT_CUSTOMREQUEST pins the method and suppresses libcurl's redirect-based
+        // POST->GET conversion, so skip it for POST when followRedirectPostToGet is enabled.
+        if (!method.empty() && !isFollowRedirectPostToGet) {
             NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_CUSTOMREQUEST, request_.GetMethod().c_str());
         }
 
-        if ((method.empty() || method == HttpConstant::HTTP_METHOD_POST || method == HttpConstant::HTTP_METHOD_PUT ||
-            method == HttpConstant::HTTP_METHOD_DELETE || method == HttpConstant::HTTP_METHOD_PATCH) &&
-            !request_.GetBody().empty()) {
+        bool needPost = (method.empty() || MethodForPost(method)) && !request_.GetBody().empty();
+        if (isFollowRedirectPostToGet) {
+            // Ensure the initial request is a POST (even with an empty body) so that
+            // CURLOPT_POSTREDIR can convert it to GET on 301/302/303.
+            needPost = true;
+        }
+        if (needPost) {
             NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_POST, 1L);
             NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_POSTFIELDS, request_.GetBody().c_str());
             NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_POSTFIELDSIZE, request_.GetBody().size());
@@ -2209,8 +2256,32 @@ std::pair<TlsVersion, CipherSuite> HttpClientTask::GetTlsVersionAndCipherSuite()
     return std::make_pair(tlsVersion, cipherSuite);
 }
 
+void HttpClientTask::ProcessTransferBytes()
+{
+    response_.SetExtraInfoItem(HttpConstant::PARAM_KEY_SENT_TOTAL_BYTES, "0");
+    response_.SetExtraInfoItem(HttpConstant::PARAM_KEY_RECEIVED_TOTAL_BYTES, "0");
+    long version = CURL_HTTP_VERSION_NONE;
+    if (curlHandle_ == nullptr || curl_easy_getinfo(curlHandle_, CURLINFO_HTTP_VERSION, &version) != CURLE_OK ||
+        version == CURL_HTTP_VERSION_NONE) {
+        return;
+    }
+    long sent = 0;
+    if (curl_easy_getinfo(curlHandle_, CURLINFO_REQUEST_SIZE, &sent) == CURLE_OK && sent > 0) {
+        response_.SetExtraInfoItem(HttpConstant::PARAM_KEY_SENT_TOTAL_BYTES, std::to_string(sent));
+    }
+    long headers = 0;
+    curl_off_t body = 0;
+    if (curl_easy_getinfo(curlHandle_, CURLINFO_HEADER_SIZE, &headers) == CURLE_OK && headers > 0 &&
+        curl_easy_getinfo(curlHandle_, CURLINFO_SIZE_DOWNLOAD_T, &body) == CURLE_OK && body >= 0 &&
+        body <= std::numeric_limits<curl_off_t>::max() - headers) {
+        auto received = static_cast<curl_off_t>(headers) + body;
+        response_.SetExtraInfoItem(HttpConstant::PARAM_KEY_RECEIVED_TOTAL_BYTES, std::to_string(received));
+    }
+}
+
 void HttpClientTask::ProcessConnectionExtraInfo()
 {
+    ProcessTransferBytes();
     if (curlHandle_ == nullptr) {
         return;
     }

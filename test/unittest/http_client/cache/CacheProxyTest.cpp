@@ -92,12 +92,18 @@ HWTEST_F(CacheProxyTest, CacheProxyReadResponseFromCacheTest003, TestSize.Level1
     response.responseTime_ = "2025-11-12 14:39:49";
     response.requestTime_ = "2025-11-12 14:20:49";
     response.responseCode_ = ResponseCode::OK;
+    response.SetExtraInfoItem(HttpConstant::PARAM_KEY_SENT_TOTAL_BYTES, "123");
+    response.SetExtraInfoItem(HttpConstant::PARAM_KEY_RECEIVED_TOTAL_BYTES, "4294967296");
     cache.strategy_.requestOptions_.method_ = HttpConstant::HTTP_METHOD_GET;
     cache.strategy_.cacheRequest_.noStore_ = false;
     cache.WriteResponseToCache(response);
     auto ret = cache.ReadResponseFromCache();
     g_cacheIsRunning.store(false);
     EXPECT_NE(ret, nullptr);
+    if (ret != nullptr) {
+        EXPECT_EQ(ret->GetExtraInfoItem(HttpConstant::PARAM_KEY_SENT_TOTAL_BYTES), "0");
+        EXPECT_EQ(ret->GetExtraInfoItem(HttpConstant::PARAM_KEY_RECEIVED_TOTAL_BYTES), "0");
+    }
 }
 
 HWTEST_F(CacheProxyTest, CacheProxyReadResponseFromCacheTest004, TestSize.Level1)

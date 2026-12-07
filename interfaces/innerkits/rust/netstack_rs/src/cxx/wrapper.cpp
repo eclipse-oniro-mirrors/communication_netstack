@@ -358,6 +358,11 @@ void SetMaxRedirects(HttpClientRequest &request, int32_t maxRedirects)
     request.SetMaxRedirects(static_cast<uint32_t>(maxRedirects));
 }
 
+void SetFollowRedirectPostToGet(HttpClientRequest &request, bool followRedirectPostToGet)
+{
+    request.SetFollowRedirectPostToGet(followRedirectPostToGet);
+}
+
 void SetSniHostName(HttpClientRequest &request, const std::string &hostName)
 {
     std::string sni = hostName;

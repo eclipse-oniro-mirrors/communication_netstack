@@ -170,6 +170,8 @@ pub struct ConnectionExtraInfo {
     pub is_proxy_connection: bool,
     pub is_cache_hit: bool,
     pub redirect_count: i32,
+    pub sent_total_bytes: i64,
+    pub received_total_bytes: i64,
 }
 
 const PARAM_KEY_NETWORK_PROTOCOL_NAME: &str = "networkProtocolName";
@@ -183,6 +185,8 @@ const PARAM_KEY_IS_REUSED_CONNECTION: &str = "isReusedConnection";
 const PARAM_KEY_IS_PROXY_CONNECTION: &str = "isProxyConnection";
 const PARAM_KEY_IS_CACHE_HIT: &str = "isCacheHit";
 const PARAM_KEY_REDIRECT_COUNT: &str = "redirectCount";
+const PARAM_KEY_SENT_TOTAL_BYTES: &str = "sentTotalBytes";
+const PARAM_KEY_RECEIVED_TOTAL_BYTES: &str = "receivedTotalBytes";
 
 pub(crate) fn performance_from_response(res: &HttpClientResponse) -> PerformanceInfo {
     let ptr = res as *const HttpClientResponse as *mut HttpClientResponse;
@@ -197,6 +201,10 @@ pub(crate) fn performance_from_response(res: &HttpClientResponse) -> Performance
         total_timing: info.total_timing,
         redirect_timing: info.redirect_timing,
     }
+}
+
+fn parse_transfer_bytes(value: &str) -> i64 {
+    value.trim().parse::<i64>().unwrap_or(0).max(0)
 }
 
 pub(crate) fn extra_info_from_response(res: &HttpClientResponse) -> ConnectionExtraInfo {
@@ -222,6 +230,28 @@ pub(crate) fn extra_info_from_response(res: &HttpClientResponse) -> ConnectionEx
         is_proxy_connection: parse_bool(get(PARAM_KEY_IS_PROXY_CONNECTION)),
         is_cache_hit: parse_bool(get(PARAM_KEY_IS_CACHE_HIT)),
         redirect_count: parse_i32(get(PARAM_KEY_REDIRECT_COUNT), 0),
+        sent_total_bytes: parse_transfer_bytes(&get(PARAM_KEY_SENT_TOTAL_BYTES)),
+        received_total_bytes: parse_transfer_bytes(&get(PARAM_KEY_RECEIVED_TOTAL_BYTES)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_transfer_bytes;
+
+    #[test]
+    fn transfer_bytes_preserves_64_bit_values() {
+        assert_eq!(parse_transfer_bytes("2147483648"), 2147483648);
+        assert_eq!(parse_transfer_bytes("4294967296"), 4294967296);
+        assert_eq!(parse_transfer_bytes("9223372036854775807"), i64::MAX);
+        assert_eq!(parse_transfer_bytes(" 123 "), 123);
+    }
+
+    #[test]
+    fn transfer_bytes_defaults_to_zero() {
+        for value in ["", "0", "-1", "invalid", "9223372036854775808"] {
+            assert_eq!(parse_transfer_bytes(value), 0);
+        }
     }
 }
 
