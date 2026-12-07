@@ -543,6 +543,10 @@ void ParseSetCookie(CArrString &setCookie, HttpResponse &response)
 
 void RequestContext::SendResponse()
 {
+    if (IsDestroyed()) {
+        NETSTACK_LOGI("RequestContext is destroyed, skip SendResponse");
+        return;
+    }
     CHttpResponse resp = { .errCode = 0,
         .errMsg = nullptr,
         .result = { .head = nullptr, .size = 0},
