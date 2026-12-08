@@ -56,6 +56,7 @@ inline void SetHttpProtocol(HttpClientRequest &request, int32_t protocol)
 }
 
 void SetMaxRedirects(HttpClientRequest &request, int32_t max_redirects);
+void SetFollowRedirectPostToGet(HttpClientRequest &request, bool follow_redirect_post_to_get);
 void SetSniHostName(HttpClientRequest &request, const std::string &host_name);
 void SetInactivityMs(HttpClientRequest &request, int32_t inactivity_ms);
 void SetCaData(HttpClientRequest &request, const std::string &ca_data);

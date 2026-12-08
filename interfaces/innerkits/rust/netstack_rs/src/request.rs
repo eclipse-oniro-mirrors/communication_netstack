@@ -38,6 +38,7 @@ use crate::wrapper::ffi::{
     SetCertificatePinning,
     SetUsingSocks5Proxy,
     SetMaxRedirects,
+    SetFollowRedirectPostToGet,
     SetSniHostName,
     SetInactivityMs,
     SetCaData,
@@ -104,6 +105,18 @@ impl<C: RequestCallback> Request<C> {
     /// Set a connect timeout for the request.
     pub fn connect_timeout(&mut self, timeout: u32) -> &mut Self {
         self.inner.pin_mut().SetConnectTimeout(timeout);
+        self
+    }
+
+    /// Set the low speed threshold in bytes per second. Requires a positive low speed time.
+    pub fn low_speed_limit(&mut self, limit: u32) -> &mut Self {
+        self.inner.pin_mut().SetLowSpeedLimit(limit);
+        self
+    }
+
+    /// Set the tolerated low speed duration in milliseconds. Requires a positive threshold.
+    pub fn low_speed_time(&mut self, time: u32) -> &mut Self {
+        self.inner.pin_mut().SetLowSpeedTime(time);
         self
     }
 
@@ -237,10 +250,22 @@ impl<C: RequestCallback> Request<C> {
         self
     }
 
+    /// Set whether a POST request should be converted to GET when following 301/302/303 redirects.
+    pub fn follow_redirect_post_to_get(&mut self, follow_redirect_post_to_get: bool) -> &mut Self {
+        SetFollowRedirectPostToGet(self.inner.pin_mut(), follow_redirect_post_to_get);
+        self
+    }
+
     /// Set a sni host name for the request.
     pub fn sni_host_name(&mut self, host_name: &str) -> &mut Self {
         let_cxx_string!(host_name = host_name);
         SetSniHostName(self.inner.pin_mut(), &host_name);
+        self
+    }
+
+    /// Set whether to verify the server certificate hostname. Enabled by default.
+    pub fn ssl_server_hostname_verification(&mut self, verify: bool) -> &mut Self {
+        self.inner.pin_mut().SetSslServerHostnameVerification(verify);
         self
     }
 

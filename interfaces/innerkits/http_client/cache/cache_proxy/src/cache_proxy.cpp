@@ -112,6 +112,9 @@ std::shared_ptr<HttpClientResponse> CacheProxy::ReadResponseFromCache()
         cachedResponse->SetExtraInfoItem(key, Base64::Decode(responseFromCache[key]));
     }
     cachedResponse->SetExtraInfoItem(HttpConstant::PARAM_KEY_IS_CACHE_HIT, "true");
+    // A cache-only response has no traffic for this request; do not replay historical counters.
+    cachedResponse->SetExtraInfoItem(HttpConstant::PARAM_KEY_SENT_TOTAL_BYTES, "0");
+    cachedResponse->SetExtraInfoItem(HttpConstant::PARAM_KEY_RECEIVED_TOTAL_BYTES, "0");
     cachedResponse->SetResponseCode(ResponseCode::OK);
     cachedResponse->ParseHeaders();
     return cachedResponse;

@@ -3618,6 +3618,31 @@ HWTEST_F(HttpClientTaskTest, SetServerSSLCertOptionTest007, TestSize.Level1)
     EXPECT_TRUE(task->SetServerSSLCertOption(task->curlHandle_));
 }
 
+HWTEST_F(HttpClientTaskTest, GetSslVerifyHostValueTest001, TestSize.Level1)
+{
+    HttpClientRequest httpReq;
+    EXPECT_EQ(HttpClientTask::GetSslVerifyHostValue(httpReq), 2L);
+
+    httpReq.SetSslServerHostnameVerification(false);
+    EXPECT_EQ(HttpClientTask::GetSslVerifyHostValue(httpReq), 0L);
+
+    httpReq.SetSslServerHostnameVerification(true);
+    EXPECT_EQ(HttpClientTask::GetSslVerifyHostValue(httpReq), 2L);
+}
+
+HWTEST_F(HttpClientTaskTest, SslServerHostnameVerificationTaskTest001, TestSize.Level1)
+{
+    HttpClientRequest httpReq;
+    httpReq.SetURL("https://www.example.com");
+    httpReq.SetSslServerHostnameVerification(false);
+    auto task = HttpSession::GetInstance().CreateTask(httpReq);
+    ASSERT_NE(task, nullptr);
+
+    EXPECT_FALSE(task->GetRequest().GetSslServerHostnameVerification());
+    EXPECT_FALSE(task->GetRequest().GetCanSkipCertVerifyFlag());
+    EXPECT_EQ(HttpClientTask::GetSslVerifyHostValue(task->GetRequest()), 0L);
+}
+
 HWTEST_F(HttpClientTaskTest, SetSSLCertOptionTest001, TestSize.Level1)
 {
     HttpClientRequest httpReq;
@@ -3833,6 +3858,21 @@ HWTEST_F(HttpClientTaskTest, SetCurlMethodTest007, TestSize.Level1)
 
     task->GetRequest().method_ = "UNSUPPORTED_METHOD";
     EXPECT_FALSE(task->SetCurlMethod());
+}
+
+HWTEST_F(HttpClientTaskTest, SetFollowRedirectPostToGetTest001, TestSize.Level1)
+{
+    HttpClientRequest httpReq;
+    httpReq.SetURL("http://www.httpbin.org/post");
+    httpReq.SetMethod(HttpConstant::HTTP_METHOD_POST);
+    httpReq.SetFollowRedirectPostToGet(true);
+    HttpSession &session = HttpSession::GetInstance();
+    auto task = session.CreateTask(httpReq);
+    ASSERT_NE(task, nullptr);
+
+    EXPECT_TRUE(task->GetRequest().GetFollowRedirectPostToGet());
+    EXPECT_TRUE(task->SetCurlMethod());
+    EXPECT_TRUE(task->SetCurlOptions());
 }
 
 HWTEST_F(HttpClientTaskTest, BuildUrlWithQueryParamsTest001, TestSize.Level1)

@@ -562,6 +562,8 @@ pub(crate) mod ffi {
         fn SetCustomMethod(request: Pin<&mut HttpClientRequest>, custom_method: &CxxString) -> bool;
         fn SetHeader(self: Pin<&mut HttpClientRequest>, key: &CxxString, val: &CxxString);
         fn SetTimeout(self: Pin<&mut HttpClientRequest>, timeout: u32);
+        fn SetLowSpeedLimit(self: Pin<&mut HttpClientRequest>, limit: u32);
+        fn SetLowSpeedTime(self: Pin<&mut HttpClientRequest>, time: u32);
         fn SetPriority(self: Pin<&mut HttpClientRequest>, priority: u32);
         fn SetConnectTimeout(self: Pin<&mut HttpClientRequest>, timeout: u32);
         unsafe fn SetBody(request: Pin<&mut HttpClientRequest>, data: *const u8, length: usize);
@@ -589,7 +591,9 @@ pub(crate) mod ffi {
         fn SetQueryParams(request: Pin<&mut HttpClientRequest>, query_params: &EscapedDataRust);
         fn SetCertificatePinning(request: Pin<&mut HttpClientRequest>, pins: &Vec<CertificatePinningRust>);
         fn SetMaxRedirects(request: Pin<&mut HttpClientRequest>, max_redirects: i32);
+        fn SetFollowRedirectPostToGet(request: Pin<&mut HttpClientRequest>, follow_redirect_post_to_get: bool);
         fn SetSniHostName(request: Pin<&mut HttpClientRequest>, host_name: &CxxString);
+        fn SetSslServerHostnameVerification(self: Pin<&mut HttpClientRequest>, verify: bool);
         fn SetReuseConnections(self: Pin<&mut HttpClientRequest>, reuse_connections: bool);
         fn SetInactivityMs(request: Pin<&mut HttpClientRequest>, inactivity_ms: i32);
         fn SetBodyOrQueryConfigured(self: Pin<&mut HttpClientRequest>, body_or_query_configured: bool);

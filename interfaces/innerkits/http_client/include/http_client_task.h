@@ -285,6 +285,12 @@ private:
     bool SetCurlOptions();
 
     /**
+     * Sets the common Curl options for the HTTP request.
+     * @return Returns true if the Curl options are set successfully, false otherwise.
+     */
+    bool DoSetCurlOptions();
+
+    /**
      * Sets the Curl options for the tracing stages.
      * @return Returns true if the trace options are set successfully, false otherwise.
      */
@@ -348,6 +354,10 @@ private:
      */
     bool SetRequestOption(CURL *handle);
 
+    bool SetLowSpeedOption(CURL *handle);
+
+    void ProcessTransferBytes();
+
     /**
      * Sets the server ssl cert options for the HTTP request.
      * @param handle The Curl handle.
@@ -380,6 +390,8 @@ private:
      */
     bool SetSSLCertOption(CURL *curl);
 
+    static long GetSslVerifyHostValue(const HttpClientRequest &request);
+
     /**
      * Ssl verify function for the HTTP request.
      * @param handle The Curl handle.
@@ -387,6 +399,7 @@ private:
      * @return Returns CURLM_OK if the set options are set successfully, error code otherwise.
      */
     CURLcode SslCtxFunction(CURL *curl, void *sslCtx);
+
     /**
      * Loads the CA certificate paths and the CA data into the SSL context.
      * The CA paths are computed in SetServerSSLCertOption at setup time.

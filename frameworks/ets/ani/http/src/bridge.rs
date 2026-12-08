@@ -92,6 +92,10 @@ pub struct HttpRequestOptions<'local> {
 
     pub connect_timeout: Option<i32>,
 
+    pub low_speed_limit: Option<i32>,
+
+    pub low_speed_time: Option<i32>,
+
     pub using_protocol: Option<HttpProtocol>,
 
     pub using_proxy: Option<AniObject<'local>>,
@@ -129,7 +133,12 @@ pub struct HttpRequestOptions<'local> {
     pub address_family: Option<AddressFamily>,
 
     pub sni_host_name: Option<String>,
+
+    pub ssl_server_hostname_verification: Option<bool>,
+
     pub max_redirects: Option<i32>,
+
+    pub follow_redirect_post_to_get: Option<bool>,
 
     pub custom_method: Option<String>,
 
@@ -412,6 +421,10 @@ pub struct ConnectionExtraInfo {
     pub is_cache_hit: bool,
 
     pub redirect_count: i32,
+
+    pub sent_total_bytes: Option<i64>,
+
+    pub received_total_bytes: Option<i64>,
 }
 
 #[ani_rs::ani(path = "@ohos.net.http.http.ValidationContextInner")]
@@ -445,6 +458,8 @@ impl From<netstack_rs::response::ConnectionExtraInfo> for ConnectionExtraInfo {
             is_proxy_connection: value.is_proxy_connection,
             is_cache_hit: value.is_cache_hit,
             redirect_count: value.redirect_count,
+            sent_total_bytes: Some(value.sent_total_bytes),
+            received_total_bytes: Some(value.received_total_bytes),
         }
     }
 }

@@ -71,6 +71,12 @@ export default namespace http {
 
     connectTimeout?: int;
 
+    /** Low speed threshold in bytes per second; requires a positive lowSpeedTime. */
+    lowSpeedLimit?: int;
+
+    /** Tolerated low speed duration in milliseconds, rounded up to seconds internally. */
+    lowSpeedTime?: int;
+
     usingProtocol?: HttpProtocol;
 
     usingProxy?: boolean | HttpProxy;
@@ -109,7 +115,11 @@ export default namespace http {
 
     sniHostName?: string;
 
+    sslServerHostnameVerification?: boolean;
+
     maxRedirects?: int;
+
+    followRedirectPostToGet?: boolean;
 
     customMethod?: string;
 
@@ -690,6 +700,12 @@ export default namespace http {
     isCacheHit: boolean;
 
     redirectCount: int;
+
+    /** Request line, headers and body bytes sent; zero when unavailable or served from cache. */
+    sentTotalBytes?: long;
+
+    /** Response status, headers and encoded body bytes received; zero when unavailable or cached. */
+    receivedTotalBytes?: long;
   }
 
   class ConnectionExtraInfoInner implements ConnectionExtraInfo {
@@ -715,6 +731,10 @@ export default namespace http {
     isCacheHit: boolean;
 
     redirectCount: int;
+
+    sentTotalBytes?: long;
+
+    receivedTotalBytes?: long;
   }
 
   export interface PerformanceTiming {

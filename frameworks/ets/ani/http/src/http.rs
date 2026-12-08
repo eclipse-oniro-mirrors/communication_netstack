@@ -236,6 +236,12 @@ pub fn http_set_options<C: RequestCallback + 'static>(
     if let Some(connect_timeout) = options.connect_timeout {
         request.connect_timeout(connect_timeout as u32);
     }
+    if let Some(limit) = options.low_speed_limit.filter(|value| *value > 0) {
+        request.low_speed_limit(limit as u32);
+    }
+    if let Some(time) = options.low_speed_time.filter(|value| *value > 0) {
+        request.low_speed_time(time as u32);
+    }
     let has_body_or_query = options.body.is_some() || options.query_params.is_some();
     if has_body_or_query {
         request.body_or_query_configured(true);
@@ -396,8 +402,14 @@ pub fn http_set_options<C: RequestCallback + 'static>(
     if let Some(max_redirects) = options.max_redirects {
         request.max_redirects(max_redirects);
     }
+    if let Some(follow_redirect_post_to_get) = options.follow_redirect_post_to_get {
+        request.follow_redirect_post_to_get(follow_redirect_post_to_get);
+    }
     if let Some(sni_host_name) = options.sni_host_name {
         request.sni_host_name(&sni_host_name);
+    }
+    if let Some(ssl_server_hostname_verification) = options.ssl_server_hostname_verification {
+        request.ssl_server_hostname_verification(ssl_server_hostname_verification);
     }
     if let Some(reuse_connections) = options.reuse_connections {
         request.reuse_connections(reuse_connections);

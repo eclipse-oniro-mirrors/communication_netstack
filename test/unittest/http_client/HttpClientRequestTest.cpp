@@ -40,6 +40,38 @@ using namespace testing::ext;
 constexpr char OTHER_CA_PATH[] = "/etc/ssl/certs/other.pem";
 static constexpr const uint32_t HTTP_DEFAULT_PRIORITY = 500;
 
+HWTEST_F(HttpClientRequestTest, LowSpeedOptionsDefaultAndCopy001, TestSize.Level1)
+{
+    HttpClientRequest request;
+    EXPECT_EQ(request.GetLowSpeedLimit(), 0U);
+    EXPECT_EQ(request.GetLowSpeedTime(), 0U);
+    request.SetLowSpeedLimit(1024);
+    request.SetLowSpeedTime(1001);
+    HttpClientRequest copied(request);
+    HttpClientRequest assigned;
+    assigned = request;
+    for (const auto *value : {&copied, &assigned}) {
+        EXPECT_EQ(value->GetLowSpeedLimit(), 1024U);
+        EXPECT_EQ(value->GetLowSpeedTime(), 1001U);
+    }
+    request.SetLowSpeedLimit(0);
+    request.SetLowSpeedTime(0);
+    EXPECT_EQ(request.GetLowSpeedLimit(), 0U);
+    EXPECT_EQ(request.GetLowSpeedTime(), 0U);
+}
+
+HWTEST_F(HttpClientRequestTest, LowSpeedOptionsBounds001, TestSize.Level1)
+{
+    HttpClientRequest request;
+    for (uint32_t value : {1U, 999U, 1000U, 1001U, static_cast<uint32_t>(INT32_MAX), UINT32_MAX}) {
+        request.SetLowSpeedLimit(value);
+        request.SetLowSpeedTime(value);
+        uint32_t expected = value > INT32_MAX ? static_cast<uint32_t>(INT32_MAX) : value;
+        EXPECT_EQ(request.GetLowSpeedLimit(), expected);
+        EXPECT_EQ(request.GetLowSpeedTime(), expected);
+    }
+}
+
 HWTEST_F(HttpClientRequestTest, GetCaPathTest001, TestSize.Level1)
 {
     HttpClientRequest req;
@@ -844,6 +876,19 @@ HWTEST_F(HttpClientRequestTest, SetMaxRedirectsTest001, TestSize.Level1)
     EXPECT_EQ(req.maxRedirects_, 15);
 }
 
+HWTEST_F(HttpClientRequestTest, SetFollowRedirectPostToGetTest001, TestSize.Level1)
+{
+    HttpClientRequest req;
+    EXPECT_FALSE(req.GetFollowRedirectPostToGet());
+
+    req.SetFollowRedirectPostToGet(true);
+    EXPECT_TRUE(req.GetFollowRedirectPostToGet());
+    EXPECT_TRUE(req.followRedirectPostToGet_);
+
+    req.SetFollowRedirectPostToGet(false);
+    EXPECT_FALSE(req.GetFollowRedirectPostToGet());
+}
+
 HWTEST_F(HttpClientRequestTest, SetSniHostNameTest001, TestSize.Level1)
 {
     HttpClientRequest req;
@@ -852,6 +897,36 @@ HWTEST_F(HttpClientRequestTest, SetSniHostNameTest001, TestSize.Level1)
     std::string sniHostName = "sni.example.com";
     req.SetSniHostName(sniHostName);
     EXPECT_EQ(req.GetSniHostName(), sniHostName);
+}
+
+HWTEST_F(HttpClientRequestTest, SetSslServerHostnameVerificationTest001, TestSize.Level1)
+{
+    HttpClientRequest req;
+    EXPECT_TRUE(req.GetSslServerHostnameVerification());
+
+    req.SetSslServerHostnameVerification(false);
+    EXPECT_FALSE(req.GetSslServerHostnameVerification());
+    EXPECT_FALSE(req.GetCanSkipCertVerifyFlag());
+
+    req.SetSslServerHostnameVerification(true);
+    EXPECT_TRUE(req.GetSslServerHostnameVerification());
+}
+
+HWTEST_F(HttpClientRequestTest, SetSslServerHostnameVerificationTest002, TestSize.Level1)
+{
+    HttpClientRequest req;
+    req.SetSslServerHostnameVerification(false);
+
+    HttpClientRequest copied(req);
+    EXPECT_FALSE(copied.GetSslServerHostnameVerification());
+
+    HttpClientRequest assigned;
+    assigned = req;
+    EXPECT_FALSE(assigned.GetSslServerHostnameVerification());
+
+    req.SetSslServerHostnameVerification(true);
+    EXPECT_FALSE(copied.GetSslServerHostnameVerification());
+    EXPECT_FALSE(assigned.GetSslServerHostnameVerification());
 }
 
 HWTEST_F(HttpClientRequestTest, SetReuseConnectionsTest001, TestSize.Level1)

@@ -210,6 +210,15 @@ public:
      */
     void SetConnectTimeout(unsigned int timeout);
 
+    /** Set the low speed threshold in bytes per second. Both low speed options must be positive. */
+    void SetLowSpeedLimit(uint32_t limit);
+
+    /** Set the tolerated low speed duration in milliseconds. Zero disables low speed detection. */
+    void SetLowSpeedTime(uint32_t time);
+
+    [[nodiscard]] uint32_t GetLowSpeedLimit() const;
+    [[nodiscard]] uint32_t GetLowSpeedTime() const;
+
     /**
      * Set the HTTP protocol for the request.
      * @param protocol The HTTP protocol to be set.
@@ -600,6 +609,17 @@ public:
      * @return The max redirects.
      */
     [[nodiscard]] uint32_t GetMaxRedirects() const;
+
+    /**
+     * Set whether a POST request should be converted to GET when following a 301/302/303 redirect.
+     * @param followRedirectPostToGet Whether to convert POST to GET.
+     */
+    void SetFollowRedirectPostToGet(bool followRedirectPostToGet);
+    /**
+     * Get whether a POST request should be converted to GET when following a 301/302/303 redirect.
+     * @return Whether to convert POST to GET.
+     */
+    [[nodiscard]] bool GetFollowRedirectPostToGet() const;
     /**
      * Set the SNI host name of the HTTP request.
      * @param sniHostName The SNI host name.
@@ -610,6 +630,18 @@ public:
      * @return The SNI host name.
      */
     [[nodiscard]] const std::string &GetSniHostName() const;
+    /**
+     * Set whether to verify the server certificate hostname. Enabled by default.
+     * Disabling hostname verification does not disable certificate chain verification.
+     * @param sslServerHostnameVerification Whether to verify the server certificate hostname.
+     */
+    void SetSslServerHostnameVerification(bool sslServerHostnameVerification);
+    /**
+     * Get whether server certificate hostname verification is enabled.
+     * @return Whether to verify the server certificate hostname.
+     */
+    [[nodiscard]] bool GetSslServerHostnameVerification() const;
+
     /**
      * Set the reuse connections flag of the HTTP request.
      * @param reuseConnections Whether to reuse connections.
@@ -738,6 +770,7 @@ private:
     HttpServerAuthentication serverAuth_;
     HttpClient::SecureData certificatePinning_;
     uint32_t maxRedirects_;
+    bool followRedirectPostToGet_;
     std::string sniHostName_;
     bool reuseConnections_;
     uint32_t inactivityMs_;
@@ -748,6 +781,9 @@ private:
     Socks5Proxy socks5Proxy_;
     int partialChain_ = -1; // -1: not set, 0: false, 1: true
     std::string pinnedPubkey_;
+    bool sslServerHostnameVerification_ = true;
+    uint32_t lowSpeedLimit_ = 0;
+    uint32_t lowSpeedTime_ = 0;
 };
 } // namespace HttpClient
 } // namespace NetStack
