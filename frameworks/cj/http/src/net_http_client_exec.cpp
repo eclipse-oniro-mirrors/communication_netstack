@@ -292,6 +292,11 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
             context->streamingCallback->dataEnd[i]();
         }
     }
+    if (context->IsDestroyed()) {
+        NETSTACK_LOGI("context is destroyed, skip SendResponse");
+        delete context;
+        return;
+    }
     context->SendResponse();
     delete context;
     context = nullptr;
