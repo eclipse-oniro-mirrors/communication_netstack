@@ -99,9 +99,12 @@ napi_value HttpModuleExports::InitHttpModule(napi_env env, napi_value exports)
 napi_value HttpModuleExports::CreateHttp(napi_env env, napi_callback_info info)
 {
     return ModuleTemplate::NewInstanceWithManagerWrapper(
-        env, info, INTERFACE_HTTP_REQUEST, [](napi_env, void *data, void *) {
+        env, info, INTERFACE_HTTP_REQUEST, [](napi_env env, void *data, void *) {
             NETSTACK_LOGD("http request handle is finalized");
             auto wrapper = reinterpret_cast<EventManagerWrapper *>(data);
+            if (wrapper != nullptr) {
+                wrapper->eventManager.ClearInterceptorRefs(env);
+            }
             delete wrapper;
         });
 }
@@ -444,6 +447,7 @@ napi_value HttpModuleExports::HttpRequest::Destroy(napi_env env, napi_callback_i
     wrapper->eventManager.ResetShareHandle();
     manager->SetEventDestroy(true);
     manager->DeleteEventReference(env);
+    wrapper->eventManager.ClearInterceptorRefs(env);
     int64_t expected = 0;
     if (g_limitSdkReport.compare_exchange_strong(expected, 1)) {
         hiAppEventReport.ReportSdkEvent(RESULT_SUCCESS, ERR_NONE);
@@ -789,7 +793,7 @@ napi_value HttpModuleExports::HttpInterceptorChain::Apply(napi_env env, napi_cal
             return rs;
         }
         napi_value interceptorInstance = interceptor->GetInstance(env);
-        napi_ref ref;
+        napi_ref ref = nullptr;
         if (napi_create_reference(env, interceptorInstance, 1, &ref) == napi_ok) {
             interceptorRefs.insert({ interceptor->interceptorType_, ref });
         }

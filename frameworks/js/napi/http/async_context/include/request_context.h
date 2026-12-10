@@ -180,6 +180,9 @@ public:
     void ParseParams(napi_value *params, size_t paramsCount) override;
 
 #if ENABLE_HTTP_INTERCEPT
+    // The context owns its own references, independent of the ones held by the http request
+    // wrapper, so releasing the wrapper references in destroy() never leaves a request in
+    // flight with dangling refs. Each side releases exactly what it created.
     void SetInterceptorRefs(const std::map<std::string, napi_ref> &interceptorRefs);
 
     HttpInterceptor *GetInterceptor();

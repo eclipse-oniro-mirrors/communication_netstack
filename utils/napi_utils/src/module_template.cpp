@@ -370,11 +370,20 @@ void DefineClassNew(napi_env env, napi_value exports, const std::initializer_lis
 napi_value InterceptorChainApply(
     napi_env env, napi_callback_info info, const std::map<std::string, napi_ref> &interceptorReferences)
 {
+    auto releaseInterceptorRefs = [env, &interceptorReferences]() {
+        for (const auto &item : interceptorReferences) {
+            if (item.second != nullptr && env != nullptr) {
+                (void)napi_delete_reference(env, item.second);
+            }
+        }
+    };
+
     size_t argCount = 1;
     napi_value args[1];
     napi_status status = napi_get_cb_info(env, info, &argCount, args, nullptr, nullptr);
     if (status != napi_ok) {
         NETSTACK_LOGE("InterceptorChainApply failed to get callback info, napi_status: %{public}d", status);
+        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
@@ -383,17 +392,20 @@ napi_value InterceptorChainApply(
     status = napi_unwrap(env, args[0], reinterpret_cast<void **>(&wrapper));
     if (status != napi_ok) {
         NETSTACK_LOGE("InterceptorChainApply failed to unwrap wrapper, napi_status: %{public}d", status);
+        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
 
     if (wrapper == nullptr) {
         NETSTACK_LOGE("InterceptorChainApply unwrap succeeded but wrapper is nullptr");
+        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
 
     NETSTACK_LOGD("InterceptorChainApply interceptor reference count: %{public}zu", interceptorReferences.size());
+    wrapper->eventManager.ClearInterceptorRefs(env);
     wrapper->eventManager.interceptorRefs_ = interceptorReferences;
     return NapiUtils::GetBoolean(env, true);
 }
