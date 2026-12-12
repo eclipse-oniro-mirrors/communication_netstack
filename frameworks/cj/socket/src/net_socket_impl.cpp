@@ -317,12 +317,12 @@ int32_t CJTcpSocketImpl::Bind(CJTcpSocketProxy *proxy, const CNetAddress &cAddr)
         }
         proxy->SetSocketFd(sockFd);
         proxy->SetFamily(address.GetSaFamily());
-        if (!ExecTcpBind(sockFd, address, proxy->GetReuseAddr())) {
-            int bindErr = errno;
-            fdsan_close_with_tag(sockFd, CJ_SOCKET_FDSAN_TAG);
-            proxy->SetSocketFd(-1);
-            return ConvertErrCode(bindErr);
-        }
+    }
+    if (!ExecTcpBind(sockFd, address, proxy->GetReuseAddr())) {
+        // Keep the fd open when bind fails, aligning with the ArkTS (NAPI) behavior:
+        // a failed bind() does not change the socket state, so the fd stays valid and
+        // the app may retry bind(), call connect(), or close() on the same instance.
+        return ConvertErrCode(errno);
     }
     return ERR_OK;
 }
