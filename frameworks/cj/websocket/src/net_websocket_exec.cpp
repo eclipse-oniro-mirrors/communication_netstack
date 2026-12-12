@@ -93,7 +93,8 @@ public:
     };
 
     explicit WebSocketContext(lws_context *context)
-        : closeStatus(LWS_CLOSE_STATUS_NOSTATUS), openStatus(0), closed_(false), threadStop_(false), context_(context)
+        : closeStatus(LWS_CLOSE_STATUS_NOSTATUS), openStatus(0), closed_(false), threadStop_(false),
+          threadStarted_(false), context_(context)
     {
     }
 
@@ -133,9 +134,19 @@ public:
         threadExitCv_.notify_one();
     }
 
+    void MarkThreadStarted()
+    {
+        threadStarted_.store(true);
+    }
+
+    // No wait if no service thread was started (ExecConnect may fail before it
+    // runs); its failure cleanup releases waiters via NotifyThreadExit().
     void WaitForThreadExit()
     {
         std::unique_lock<std::mutex> lock(threadExitMutex_);
+        if (!threadStarted_.load()) {
+            return;
+        }
         threadExitCv_.wait(lock, [this]() { return threadExited_; });
     }
 
@@ -164,11 +175,6 @@ public:
         return data;
     }
 
-    void SetContext(lws_context *context)
-    {
-        context_ = context;
-    }
-
     lws_context *GetContext()
     {
         return context_;
@@ -185,7 +191,7 @@ public:
 
     void SetLws(lws *wsi)
     {
-        std::lock_guard<std::mutex> lock(mutexForLws_);
+        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
         if (wsi == nullptr) {
             NETSTACK_LOGD("set wsi nullptr");
         }
@@ -194,12 +200,34 @@ public:
 
     void TriggerWritable()
     {
-        std::lock_guard<std::mutex> lock(mutexForLws_);
+        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
         if (wsi_ == nullptr) {
             NETSTACK_LOGE("wsi is nullptr, can not trigger");
             return;
         }
         lws_callback_on_writable(wsi_);
+    }
+
+    // Serialized lws_service step: lws context APIs must never run concurrently.
+    int ServiceOnce()
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
+        if (context_ == nullptr) {
+            return -1;
+        }
+        return lws_service(context_, 0);
+    }
+
+    // Destroys under the lock; recursive_mutex allows same-thread re-entry.
+    void DestroyContext()
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
+        if (context_ == nullptr) {
+            return;
+        }
+        wsi_ = nullptr;
+        lws_context_destroy(context_);
+        context_ = nullptr;
     }
 
     std::map<std::string, std::string> header;
@@ -217,9 +245,11 @@ private:
 
     std::atomic_bool threadStop_;
 
+    std::atomic_bool threadStarted_;
+
     std::mutex mutex_;
 
-    std::mutex mutexForLws_;
+    std::recursive_mutex mutexForLws_;
 
     lws_context *context_;
 
@@ -375,10 +405,9 @@ void RunService(std::shared_ptr<WebSocketContext> webSocketContext, CJWebsocketP
         return;
     }
     while (res >= 0 && !webSocketContext->IsThreadStop()) {
-        res = lws_service(context, 0);
+        res = webSocketContext->ServiceOnce();
     }
-    lws_context_destroy(context);
-    webSocketContext->SetContext(nullptr);
+    webSocketContext->DestroyContext();
     websocketProxy->SetWebSocketContext(nullptr);
     webSocketContext->NotifyThreadExit();
     NETSTACK_LOGI("websocket run service end");
@@ -413,6 +442,8 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         lwsContext = lws_create_context(&info);
         webSocketContext = std::make_shared<WebSocketContext>(lwsContext);
         webSocketContext->header = context->header;
+        // Set before the connect attempt so Destroy waits for thread exit.
+        webSocketContext->MarkThreadStarted();
         websocketProxy->SetWebSocketContext(webSocketContext);
     } else {
         NETSTACK_LOGE("Websocket connect already exist");
@@ -420,9 +451,10 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         return false;
     }
     if (!CreatConnectInfo(context, lwsContext, websocketProxy)) {
-        webSocketContext->SetContext(nullptr);
-        lws_context_destroy(lwsContext);
+        webSocketContext->DestroyContext();
         websocketProxy->SetWebSocketContext(nullptr);
+        // No service thread here: release a Destroy waiting on threadExited_.
+        webSocketContext->NotifyThreadExit();
         return false;
     }
     std::thread serviceThread(RunService, webSocketContext, websocketProxy);
@@ -489,8 +521,8 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
         return false;
     }
 
-    if (webSocketContext->IsClosed()) {
-        NETSTACK_LOGE("connection has been closed");
+    if (webSocketContext->IsClosed() || webSocketContext->IsThreadStop()) {
+        NETSTACK_LOGE("session has been closed or stopped");
         return false;
     }
     webSocketContext->Close(static_cast<lws_close_status>(context->code), context->reason);
@@ -510,7 +542,7 @@ void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
     }
     webSocketContext->SetThreadStop(true);
     webSocketContext->Close(LWS_CLOSE_STATUS_NORMAL, "");
-    webSocketContext->TriggerWritable();
+    // No TriggerWritable here: lws APIs must not run concurrently with destroy.
     webSocketContext->WaitForThreadExit();
 }
 
