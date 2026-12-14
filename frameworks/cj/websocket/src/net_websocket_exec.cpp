@@ -139,12 +139,24 @@ public:
         threadStarted_.store(true);
     }
 
-    // No wait if no service thread was started (ExecConnect may fail before it
-    // runs); its failure cleanup releases waiters via NotifyThreadExit().
+    void MarkServiceThreadId()
+    {
+        std::lock_guard<std::mutex> lock(threadExitMutex_);
+        serviceThreadId_ = std::this_thread::get_id();
+    }
+
+    bool IsThreadExited()
+    {
+        std::lock_guard<std::mutex> lock(threadExitMutex_);
+        return threadExited_;
+    }
+
+    // No wait if no service thread exists or Destroy runs on the service
+    // thread itself; ExecConnect's failure cleanup releases other waiters.
     void WaitForThreadExit()
     {
         std::unique_lock<std::mutex> lock(threadExitMutex_);
-        if (!threadStarted_.load()) {
+        if (!threadStarted_.load() || std::this_thread::get_id() == serviceThreadId_) {
             return;
         }
         threadExitCv_.wait(lock, [this]() { return threadExited_; });
@@ -262,6 +274,8 @@ private:
     std::condition_variable threadExitCv_;
 
     bool threadExited_ = false;
+
+    std::thread::id serviceThreadId_;
 };
 
 static uint8_t* CreateOpenPara(uint32_t status, const std::string &message)
@@ -394,21 +408,25 @@ bool NetWebSocketExec::CreatConnectInfo(WebSocketConnectContext *context,
     return true;
 }
 
-void RunService(std::shared_ptr<WebSocketContext> webSocketContext, CJWebsocketProxy* websocketProxy)
+// Never touch CJWebsocketProxy here: its lifetime is owned by the CJ side.
+// Destroy() detaches the proxy from this context after waiting for exit.
+void RunService(std::shared_ptr<WebSocketContext> webSocketContext)
 {
     NETSTACK_LOGI("websocket run service start");
+    webSocketContext->MarkServiceThreadId();
     int res = 0;
     lws_context *context = webSocketContext->GetContext();
     if (context == nullptr) {
         NETSTACK_LOGE("context is null");
+        webSocketContext->SetThreadStop(true);
         webSocketContext->NotifyThreadExit();
         return;
     }
     while (res >= 0 && !webSocketContext->IsThreadStop()) {
         res = webSocketContext->ServiceOnce();
     }
+    webSocketContext->SetThreadStop(true);
     webSocketContext->DestroyContext();
-    websocketProxy->SetWebSocketContext(nullptr);
     webSocketContext->NotifyThreadExit();
     NETSTACK_LOGI("websocket run service end");
 }
@@ -438,18 +456,18 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
     }
     lws_context *lwsContext = nullptr;
     std::shared_ptr<WebSocketContext> webSocketContext;
-    if (websocketProxy->GetWebSocketContext() == nullptr) {
-        lwsContext = lws_create_context(&info);
-        webSocketContext = std::make_shared<WebSocketContext>(lwsContext);
-        webSocketContext->header = context->header;
-        // Set before the connect attempt so Destroy waits for thread exit.
-        webSocketContext->MarkThreadStarted();
-        websocketProxy->SetWebSocketContext(webSocketContext);
-    } else {
+    auto existingContext = websocketProxy->GetWebSocketContext();
+    if (existingContext != nullptr && !existingContext->IsThreadExited()) {
         NETSTACK_LOGE("Websocket connect already exist");
         context->SetErrorCode(WEBSOCKET_ERROR_CODE_CONNECT_AlREADY_EXIST);
         return false;
     }
+    lwsContext = lws_create_context(&info);
+    webSocketContext = std::make_shared<WebSocketContext>(lwsContext);
+    webSocketContext->header = context->header;
+    // Set before the connect attempt so Destroy waits for thread exit.
+    webSocketContext->MarkThreadStarted();
+    websocketProxy->SetWebSocketContext(webSocketContext);
     if (!CreatConnectInfo(context, lwsContext, websocketProxy)) {
         webSocketContext->DestroyContext();
         websocketProxy->SetWebSocketContext(nullptr);
@@ -457,7 +475,7 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         webSocketContext->NotifyThreadExit();
         return false;
     }
-    std::thread serviceThread(RunService, webSocketContext, websocketProxy);
+    std::thread serviceThread(RunService, webSocketContext);
 
 #if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
     pthread_setname_np(WEBSOCKET_CLIENT_THREAD_RUN);
@@ -544,6 +562,8 @@ void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
     webSocketContext->Close(LWS_CLOSE_STATUS_NORMAL, "");
     // No TriggerWritable here: lws APIs must not run concurrently with destroy.
     webSocketContext->WaitForThreadExit();
+    // The service thread never touches the proxy, so detach here after exit.
+    websocketProxy->SetWebSocketContext(nullptr);
 }
 
 bool NetWebSocketExec::ParseUrl(WebSocketConnectContext *context, char *protocol, size_t protocolLen, char *address,
