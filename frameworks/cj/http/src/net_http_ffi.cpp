@@ -80,18 +80,13 @@ EXTERN_C_START
             SetUnknowError(ret);
             return ret;
         }
-        auto context = req->Request(std::string(url), opt, isInStream);
+        auto context = req->Request(std::string(url), opt, isInStream, CJLambda::Create(callback));
         if (context == nullptr) {
             // curl initialize failed
             SetUnknowError(ret);
             return ret;
         }
-        if (isInStream) {
-            context->streamingCallback = req->callbacks;
-        }
 
-        context->respCallback = CJLambda::Create(callback);
-        
         if (context->IsPermissionDenied() || !context->IsParseOK()) {
             ret.code = context->GetErrorCode();
             ret.data = MallocCString(context->GetErrorMessage());

@@ -275,6 +275,13 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
         NETSTACK_LOGE("can not find context");
         return;
     }
+    // 销毁判断必须前置到任何回调读取/遍历之前，避免读取已销毁请求的 dataEnd 回调，
+    // 也避免与 HttpRequestProxy::Destroy() 并发访问 callbacks。
+    if (context->IsDestroyed()) {
+        NETSTACK_LOGI("context is destroyed, skip callbacks and SendResponse");
+        delete context;
+        return;
+    }
     NETSTACK_LOGI("priority = %{public}d", context->options.GetPriority());
     context->SetExecOK(GetCurlDataFromHandle(handle, context, msg->msg, msg->data.result));
     CacheCurlPerformanceTiming(handle, context);
