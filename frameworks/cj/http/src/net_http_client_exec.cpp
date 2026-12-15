@@ -1031,10 +1031,17 @@ size_t NetHttpClientExec::OnWritingMemoryHeader(const void *data, size_t size, s
         if (!context->IsDestroyed() && (!headersCallbacks.empty() || !headersOnceCallbacks.empty())) {
             auto headersMap = MakeHeaderWithSetCookie(context);
             for (auto &callback : headersCallbacks) {
+                // 回调中也可能触发 destroy，调用前逐次校验
+                if (context->IsDestroyed()) {
+                    break;
+                }
                 auto ret = g_map2CArrString(headersMap);
                 callback(ret);
             }
             for (auto &callback : headersOnceCallbacks) {
+                if (context->IsDestroyed()) {
+                    break;
+                }
                 auto ret = g_map2CArrString(headersMap);
                 callback(ret);
             }
@@ -1079,6 +1086,9 @@ int NetHttpClientExec::ProgressCallback(void *userData, curl_off_t dltotal, curl
         if (!context->IsDestroyed() && !IsContextDeleted(context) && !sendProgressCallbacks.empty()) {
             auto ulLen = context->GetUlLen();
             for (auto &callback : sendProgressCallbacks) {
+                if (context->IsDestroyed()) {
+                    break;
+                }
                 CDataSendProgressInfo info = {.sendSize = ulLen.nLen, .totalSize = ulLen.tLen};
                 callback(info);
             }
@@ -1100,6 +1110,9 @@ int NetHttpClientExec::ProgressCallback(void *userData, curl_off_t dltotal, curl
             !receiveProgressCallbacks.empty() && dlnow != 0) {
             auto dlLen = context->GetDlLen();
             for (auto &callback : receiveProgressCallbacks) {
+                if (context->IsDestroyed()) {
+                    break;
+                }
                 CDataReceiveProgressInfo info = {.receiveSize = dlLen.nLen, .totalSize = dlLen.tLen};
                 callback(info);
             }
