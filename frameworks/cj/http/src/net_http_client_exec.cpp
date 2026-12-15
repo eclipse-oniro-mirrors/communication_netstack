@@ -295,8 +295,12 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
         dataEndCallbacks = context->streamingCallback->dataEnd;
     }
     // call onDataEnd
-    if (!dataEndCallbacks.empty()) {
+    if (!context->IsDestroyed() && !dataEndCallbacks.empty()) {
         for (auto &callback : dataEndCallbacks) {
+            // 前一个回调中也可能触发 destroy，调用前逐次校验
+            if (context->IsDestroyed()) {
+                break;
+            }
             callback();
         }
     }
@@ -958,6 +962,10 @@ size_t NetHttpClientExec::OnWritingMemoryBody(const void *data, size_t size, siz
         auto tmp = context->GetTempData();
         context->PopTempData();
         for (auto &callback : dataReceiveCallbacks) {
+            // 快照拷贝后、真正调用前再次校验，避免拷贝期间发生 destroy 后仍触发回调
+            if (context->IsDestroyed()) {
+                break;
+            }
             CArrUI8 body;
             body.head = reinterpret_cast<uint8_t*>(MallocCString(tmp));
             body.size = static_cast<int64_t>(tmp.size());
