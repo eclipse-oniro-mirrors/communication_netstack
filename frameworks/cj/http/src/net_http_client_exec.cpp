@@ -289,14 +289,15 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
         CacheProxy proxy(context->options);
         proxy.WriteResponseToCache(context->response);
     }
-    size_t callbackSize = 0;
+    std::vector<std::function<void()>> dataEndCallbacks;
     if (context->IsRequestInStream() && context->streamingCallback != nullptr) {
-        callbackSize = context->streamingCallback->dataEnd.size();
+        std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
+        dataEndCallbacks = context->streamingCallback->dataEnd;
     }
     // call onDataEnd
-    if (callbackSize > 0) {
-        for (size_t i = 0; i < callbackSize; i++) {
-            context->streamingCallback->dataEnd[i]();
+    if (!dataEndCallbacks.empty()) {
+        for (auto &callback : dataEndCallbacks) {
+            callback();
         }
     }
     if (context->IsDestroyed()) {
@@ -946,20 +947,21 @@ size_t NetHttpClientExec::OnWritingMemoryBody(const void *data, size_t size, siz
         context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
         return 0;
     }
-    size_t callbackSize = 0;
+    std::vector<std::function<void(CArrUI8)>> dataReceiveCallbacks;
     if (context->streamingCallback != nullptr) {
-        callbackSize = context->streamingCallback->dataReceive.size();
+        std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
+        dataReceiveCallbacks = context->streamingCallback->dataReceive;
     }
-    if (context->IsRequestInStream() && callbackSize > 0) {
+    if (context->IsRequestInStream() && !dataReceiveCallbacks.empty()) {
         context->SetTempData(data, size * memBytes);
         // call OnDataReceive
         auto tmp = context->GetTempData();
         context->PopTempData();
-        for (size_t i = 0; i < callbackSize; i++) {
+        for (auto &callback : dataReceiveCallbacks) {
             CArrUI8 body;
             body.head = reinterpret_cast<uint8_t*>(MallocCString(tmp));
             body.size = static_cast<int64_t>(tmp.size());
-            context->streamingCallback->dataReceive[i](body);
+            callback(body);
         }
         context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
         return size * memBytes;
@@ -1008,25 +1010,26 @@ size_t NetHttpClientExec::OnWritingMemoryHeader(const void *data, size_t size, s
     context->response.AppendRawHeader(data, size * memBytes);
     if (CommonUtils::EndsWith(context->response.GetRawHeader(), HTTP_RESPONSE_HEADER_SEPARATOR)) {
         context->response.ParseHeaders();
-        int callbackSize = 0;
-        int callOnceSize = 0;
+        std::vector<std::function<void(CArrString)>> headersCallbacks;
+        std::vector<std::function<void(CArrString)>> headersOnceCallbacks;
         if (context->streamingCallback) {
-            callbackSize = static_cast<int>(context->streamingCallback->headersReceive.size());
-            callOnceSize = static_cast<int>(context->streamingCallback->headersReceiveOnce.size());
+            std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
+            headersCallbacks = context->streamingCallback->headersReceive;
+            headersOnceCallbacks = context->streamingCallback->headersReceiveOnce;
+            context->streamingCallback->headersReceiveOnce.clear();
         }
         
         // call onHeadersReceive
-        if (!context->IsDestroyed() && (callbackSize > 0 || callOnceSize > 0)) {
+        if (!context->IsDestroyed() && (!headersCallbacks.empty() || !headersOnceCallbacks.empty())) {
             auto headersMap = MakeHeaderWithSetCookie(context);
-            for (int i = 0; i < callbackSize; i++) {
+            for (auto &callback : headersCallbacks) {
                 auto ret = g_map2CArrString(headersMap);
-                context->streamingCallback->headersReceive[i](ret);
+                callback(ret);
             }
-            for (int i = 0; i < callOnceSize; i++) {
+            for (auto &callback : headersOnceCallbacks) {
                 auto ret = g_map2CArrString(headersMap);
-                context->streamingCallback->headersReceiveOnce[i](ret);
+                callback(ret);
             }
-            context->streamingCallback->headersReceiveOnce.clear();
         }
     }
     context->StopAndCachePerformanceTiming(RESPONSE_HEADER_TIMING);
@@ -1059,16 +1062,17 @@ int NetHttpClientExec::ProgressCallback(void *userData, curl_off_t dltotal, curl
     }
     if (ultotal != 0 && ultotal >= ulnow && !context->CompareWithLastElement(ulnow, ultotal)) {
         context->SetUlLen(ulnow, ultotal);
-        size_t callbackSize = 0;
+        std::vector<std::function<void(CDataSendProgressInfo)>> sendProgressCallbacks;
         if (context->streamingCallback != nullptr) {
-            callbackSize = context->streamingCallback->dataSendProgress.size();
+            std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
+            sendProgressCallbacks = context->streamingCallback->dataSendProgress;
         }
         // call OnDataUploadProgress
-        if (!IsContextDeleted(context) && callbackSize > 0) {
+        if (!context->IsDestroyed() && !IsContextDeleted(context) && !sendProgressCallbacks.empty()) {
             auto ulLen = context->GetUlLen();
-            for (size_t i = 0; i < callbackSize; i++) {
+            for (auto &callback : sendProgressCallbacks) {
                 CDataSendProgressInfo info = {.sendSize = ulLen.nLen, .totalSize = ulLen.tLen};
-                context->streamingCallback->dataSendProgress[i](info);
+                callback(info);
             }
         }
     }
@@ -1077,17 +1081,19 @@ int NetHttpClientExec::ProgressCallback(void *userData, curl_off_t dltotal, curl
     }
     if (dltotal != 0) {
         context->SetDlLen(dlnow, dltotal);
-        int callbackSize = 0;
+        std::vector<std::function<void(CDataReceiveProgressInfo)>> receiveProgressCallbacks;
         if (context->streamingCallback != nullptr) {
-            callbackSize = static_cast<int>(context->streamingCallback->dataReceiveProgress.size());
+            std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
+            receiveProgressCallbacks = context->streamingCallback->dataReceiveProgress;
         }
 
         // call OnDataProgress
-        if (!IsContextDeleted(context) && callbackSize > 0 && dlnow != 0) {
+        if (!context->IsDestroyed() && !IsContextDeleted(context) &&
+            !receiveProgressCallbacks.empty() && dlnow != 0) {
             auto dlLen = context->GetDlLen();
-            for (int i = 0; i < callbackSize; i++) {
+            for (auto &callback : receiveProgressCallbacks) {
                 CDataReceiveProgressInfo info = {.receiveSize = dlLen.nLen, .totalSize = dlLen.tLen};
-                context->streamingCallback->dataReceiveProgress[i](info);
+                callback(info);
             }
         }
     }

@@ -47,6 +47,8 @@ struct LoadBytes {
 };
 
 struct RequestCallback {
+    // 保护回调容器的增删（CJ_On*/CJ_Off*）与 worker 线程遍历，避免并发读写。
+    std::mutex mtx;
     std::vector<std::function<void(CArrString)>> headersReceive;
     std::vector<std::function<void(CArrString)>> headersReceiveOnce;
     std::vector<std::function<void(CArrUI8)>> dataReceive;

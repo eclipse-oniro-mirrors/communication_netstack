@@ -104,6 +104,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         if (once) {
             req->callbacks->headersReceiveOnce.push_back(CJLambda::Create(callback));
         } else {
@@ -118,6 +119,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->headersReceiveOnce.clear();
         req->callbacks->headersReceive.clear();
     }
@@ -129,6 +131,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataReceive.push_back(CJLambda::Create(callback));
     }
 
@@ -139,6 +142,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataReceive.clear();
     }
 
@@ -149,6 +153,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataEnd.push_back(CJLambda::Create(callback));
     }
 
@@ -159,6 +164,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataEnd.clear();
     }
 
@@ -169,6 +175,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataReceiveProgress.push_back(CJLambda::Create(callback));
     }
 
@@ -179,6 +186,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataReceiveProgress.clear();
     }
 
@@ -189,6 +197,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataSendProgress.push_back(CJLambda::Create(callback));
     }
 
@@ -199,6 +208,7 @@ EXTERN_C_START
             NETSTACK_LOGE("Failed to get HttpRequestProxy.");
             return;
         }
+        std::lock_guard<std::mutex> lock(req->callbacks->mtx);
         req->callbacks->dataSendProgress.clear();
     }
 
