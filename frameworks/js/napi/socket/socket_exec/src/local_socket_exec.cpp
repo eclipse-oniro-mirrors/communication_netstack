@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
+#include <system_error>
 #include <unistd.h>
 
 #if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
@@ -749,6 +750,26 @@ static void AcceptHandler(int fd, LocalSocketServerManager *mgr, const LocalSock
     close(setupFd);
 }
 
+static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, struct sockaddr_un &clientAddress,
+                            socklen_t &clientAddrLength, LocalSocketServerManager *mgr,
+                            const LocalSocketMessageCallback &callback)
+{
+    int listenFd = eventManager->GetSocketFd();
+    int listenDupFd = listenFd >= 0 ? dup(listenFd) : -1;
+    if (listenDupFd < 0) {
+        return;
+    }
+    int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
+    close(listenDupFd);
+    try {
+        std::thread th(AcceptHandler, connectFd, mgr, callback);
+        th.detach();
+    } catch (const std::system_error &e) {
+        NETSTACK_LOGE("create accept handler thread fail, err: %{public}s", e.what());
+        close(connectFd);
+    }
+}
+
 static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventManager, LocalSocketServerManager *mgr,
                                     const LocalSocketMessageCallback &callback)
 {
@@ -787,16 +808,7 @@ static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventMa
                 break;
             }
             if ((mgr->events_[i].data.fd == eventManager->GetSocketFd()) && (mgr->events_[i].events & EPOLLIN)) {
-                int listenFd = eventManager->GetSocketFd();
-                int listenDupFd = listenFd >= 0 ? dup(listenFd) : -1;
-                if (listenDupFd < 0) {
-                    continue;
-                }
-                int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress),
-                    &clientAddrLength);
-                close(listenDupFd);
-                std::thread th(AcceptHandler, connectFd, mgr, callback);
-                th.detach();
+                AcceptNewClient(eventManager, clientAddress, clientAddrLength, mgr, callback);
             } else if ((mgr->events_[i].data.fd != eventManager->GetSocketFd()) && (mgr->events_[i].events & EPOLLIN)) {
                 RecvHandler(mgr->events_[i].data.fd, callback, mgr);
             }

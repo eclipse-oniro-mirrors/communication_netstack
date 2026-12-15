@@ -28,7 +28,7 @@
 
 static constexpr int64_t ONE_DAY_MILLISECONDS = 24 * 60 * 60 * 1000L;
 static constexpr int64_t CONVERT_TO_MILLISECONDS = 1000;
-static constexpr int64_t MAX_TIME_SECONDS = INT64_MAX / CONVERT_TO_MILLISECONDS;
+static constexpr int64_t MAX_TIME_SECONDS = INT64_MAX / CONVERT_TO_MILLISECONDS / 2;
 
 // RFC 7234
 

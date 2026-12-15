@@ -278,7 +278,7 @@ static void OH_Http_DestroyResponse(Http_Response **response)
         OH_Http_DestroyHeaders(&(*response)->headers);
     }
     if ((*response)->body.buffer != nullptr) {
-        free((void *)(*response)->body.buffer);
+        free(const_cast<char *>((*response)->body.buffer));
         (*response)->body.buffer = nullptr;
     }
     if ((*response)->cookies != nullptr) {
