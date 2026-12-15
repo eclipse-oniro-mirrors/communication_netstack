@@ -115,6 +115,8 @@ private:
 
     static bool IsContextDeleted(RequestContext *context);
 
+    static void NotifyDataEnd(RequestContext *context);
+
     struct RequestInfo {
         RequestInfo() = delete;
         ~RequestInfo() = default;

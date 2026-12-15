@@ -289,6 +289,19 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
         CacheProxy proxy(context->options);
         proxy.WriteResponseToCache(context->response);
     }
+    NotifyDataEnd(context);
+    if (context->IsDestroyed()) {
+        NETSTACK_LOGI("context is destroyed, skip SendResponse");
+        delete context;
+        return;
+    }
+    context->SendResponse();
+    delete context;
+    context = nullptr;
+}
+
+void NetHttpClientExec::NotifyDataEnd(RequestContext *context)
+{
     std::vector<std::function<void()>> dataEndCallbacks;
     if (context->IsRequestInStream() && context->streamingCallback != nullptr) {
         std::lock_guard<std::mutex> lock(context->streamingCallback->mtx);
@@ -304,14 +317,6 @@ void NetHttpClientExec::HandleCurlData(CURLMsg *msg)
             callback();
         }
     }
-    if (context->IsDestroyed()) {
-        NETSTACK_LOGI("context is destroyed, skip SendResponse");
-        delete context;
-        return;
-    }
-    context->SendResponse();
-    delete context;
-    context = nullptr;
 }
 
 std::string NetHttpClientExec::MakeUrl(const std::string &url, std::string param, const std::string &extraParam)
