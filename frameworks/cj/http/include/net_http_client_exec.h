@@ -117,6 +117,12 @@ private:
 
     static void NotifyDataEnd(RequestContext *context);
 
+    static void NotifyHeadersReceive(RequestContext *context);
+
+    static void NotifyDataSendProgress(RequestContext *context);
+
+    static void NotifyDataReceiveProgress(RequestContext *context);
+
     struct RequestInfo {
         RequestInfo() = delete;
         ~RequestInfo() = default;
