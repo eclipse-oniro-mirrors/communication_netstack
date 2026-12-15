@@ -126,6 +126,7 @@ ohos_unittest("socket_unittest") {
     "$TLS_NAPI/src/tlssocketserver_exec.cpp",
     "$TLS_NAPI/src/tlssocketserver_module.cpp",
     "SocketTest.cpp",
+    "TcpServerCloseTest.cpp",
   ]
 
   deps = [
