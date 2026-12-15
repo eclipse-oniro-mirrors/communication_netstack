@@ -110,6 +110,12 @@ void NotifyRegisterEvent();
 
 std::shared_ptr<SocketConfig> GetSharedConfig(const std::shared_ptr<EventManager> &manager);
 
+/*
+ * 关闭前按属主纪律销号：CAS 成功才 close，避免与 finalize、close() 等路径并发双关。
+ * fd 0 是合法 fd（见 event_manager.h 的约定），因此判据用 fd >= 0 而不是 fd > 0。
+ */
+bool CloseSocketIfOwner(const std::shared_ptr<EventManager> &manager, int fd);
+
 /* async work execute */
 bool ExecUdpBind(BindContext *context);
 

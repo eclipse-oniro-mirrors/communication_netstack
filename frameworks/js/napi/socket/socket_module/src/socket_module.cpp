@@ -203,12 +203,12 @@ void FinalizeTcpSocketServer(napi_env, void *data, void *)
         int sock = manager->GetSocketFd();
         if (sock >= 0) {
             NETSTACK_LOGI("finalize close all listenfd");
-            manager->SetSocketFd(-1);
             auto config = SocketExec::GetSharedConfig(manager);
             if (config != nullptr) {
+                manager->SetSocketFd(-1);
                 config->ShutdownAllSockets();
             } else {
-                close(sock);
+                SocketExec::CloseSocketIfOwner(manager, sock);
             }
         }
         lock.unlock();
@@ -377,6 +377,13 @@ static bool MakeTcpServerSocket(napi_env env, napi_value thisVal, TcpServerListe
     if (!CommonUtils::HasInternetPermission()) {
         context->SetPermissionDenied(true);
         return false;
+    }
+    auto manager = context->GetSharedManager();
+    if (manager != nullptr && manager->GetSocketConfig() == nullptr) {
+        int staleFd = manager->GetSocketFd();
+        if (SocketExec::CloseSocketIfOwner(manager, staleFd)) {
+            NETSTACK_LOGI("close stale listen fd %{public}d: listen never succeeded", staleFd);
+        }
     }
     int sock = ExecCommonUtils::MakeTcpSocket(context->address_.GetSaFamily(), false);
     if (sock < 0) {

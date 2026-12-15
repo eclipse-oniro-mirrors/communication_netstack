@@ -2627,6 +2627,21 @@ bool ExecTcpServerListen(TcpServerListenContext *context)
     return true;
 }
 
+bool CloseSocketIfOwner(const std::shared_ptr<EventManager> &manager, int fd)
+{
+    if (manager == nullptr || fd < 0) {
+        return false;
+    }
+    if (!manager->SetSocketFdIfEqual(fd)) {
+        return false;
+    }
+    if (close(fd) < 0) {
+        NETSTACK_LOGE("close fd %{public}d failed, errno %{public}d", fd, errno);
+        return false;
+    }
+    return true;
+}
+
 std::shared_ptr<SocketConfig> GetSharedConfig(const std::shared_ptr<EventManager> &manager)
 {
     if (manager == nullptr) {
@@ -2653,6 +2668,11 @@ bool ExecTcpServerClose(TcpServerCloseContext *context)
     }
     auto config = GetSharedConfig(context->GetSharedManager());
     if (config == nullptr) {
+        // listen 从未成功：此处释放 fd，但返回值保持 false，以维持 TCPServer.close() 对外的
+        // 错误码 2301000 不变。不要改成 return true。
+        if (CloseSocketIfOwner(context->GetSharedManager(), sock)) {
+            NETSTACK_LOGI("close listen fd %{public}d: listen never succeeded", sock);
+        }
         return false;
     }
     config->ShutdownAllSockets();

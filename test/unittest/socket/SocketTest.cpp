@@ -17,6 +17,7 @@
 #include "gtest/gtest.h"
 #include <atomic>
 #include <cerrno>
+#include <dirent.h>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -2199,6 +2200,357 @@ HWTEST_F(SocketTest, ExecCloseStaleFdNoResetTest013, TestSize.Level1)
     /* 修复点：close 失败路径也必须完成销号，不能把作废的 fd 号留在登记本里被再次 close */
     EXPECT_EQ(eventManager->GetSocketFd(), -1);
     close(fds[1]);
+}
+
+/* listen 前失败场景使用的地址：TEST-NET-1，设备上不存在，bind 必然失败 */
+static constexpr const char *LISTEN_FAIL_IP = "192.0.2.1";
+
+static int CountOpenFds()
+{
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir == nullptr) {
+        return -1;
+    }
+    int count = 0;
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        ++count;
+    }
+    closedir(dir);
+    return count;
+}
+
+static bool IsFdClosed(int fd)
+{
+    errno = 0;
+    int ret = fcntl(fd, F_GETFD);
+    return ret < 0 && errno == EBADF;
+}
+
+/*
+ * 造一个 listen 必然失败的 TCPServer 句柄：socket 建好、登记到 EventManager，
+ * bind 到设备上不存在的地址，ExecTcpServerListen 返回 false，此时 SocketConfig 尚未创建。
+ */
+static int CreateFailingListenServer(napi_env env, const std::shared_ptr<EventManager> &eventManager)
+{
+    int serverFd = CreateTcpServerSocket();
+    if (serverFd < 0) {
+        return -1;
+    }
+    eventManager->SetSocketFd(serverFd);
+    TcpServerListenContext listenContext(env, eventManager);
+    InitTcpServerListenContext(listenContext, LISTEN_FAIL_IP, 0);
+    if (SocketExec::ExecTcpServerListen(&listenContext)) {
+        close(serverFd);
+        return -2;
+    }
+    return serverFd;
+}
+
+/*
+ * 原始问题角度：listen 失败后 fd 还挂在句柄上，应用调用 close 时必须把 fd 真正还回内核。
+ * 修复前 close 直接返回 false，fd 一直泄漏到进程退出。
+ */
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest001, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    /* listen 失败但还没 close，fd 仍有效，句柄上登记的仍是它 */
+    EXPECT_EQ(eventManager->GetSocketFd(), serverFd);
+    EXPECT_FALSE(IsFdClosed(serverFd));
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    /* 兼容语义：listen 未成功的 close 依旧返回 false，不改变上层错误码 */
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+
+    /* 修复点：close 分支清掉登记并关闭 fd */
+    EXPECT_EQ(eventManager->GetSocketFd(), -1);
+    EXPECT_TRUE(IsFdClosed(serverFd));
+}
+
+/* 原始问题角度：反复 listen 失败再 close，进程打开的 fd 数量不应上涨 */
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest002, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    constexpr int ROUNDS = 100;
+
+    auto warmUpManager = std::make_shared<EventManager>();
+    int warmUpFd = CreateFailingListenServer(env, warmUpManager);
+    ASSERT_GE(warmUpFd, 0);
+    TcpServerCloseContext warmUpCloseContext(env, warmUpManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&warmUpCloseContext));
+
+    int fdCountBefore = CountOpenFds();
+    ASSERT_GT(fdCountBefore, 0);
+
+    for (int i = 0; i < ROUNDS; ++i) {
+        auto manager = std::make_shared<EventManager>();
+        int fd = CreateFailingListenServer(env, manager);
+        ASSERT_GE(fd, 0);
+        TcpServerCloseContext closeContext(env, manager);
+        EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    }
+
+    int fdCountAfter = CountOpenFds();
+    EXPECT_GT(fdCountAfter, 0);
+    EXPECT_LE(fdCountAfter, fdCountBefore + 4);
+}
+
+/* 基础功能角度：listen 成功的路径不受影响，close 仍返回 true 并回收监听 fd */
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest003, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateTcpServerSocket();
+    ASSERT_GE(serverFd, 0);
+    eventManager->SetSocketFd(serverFd);
+
+    TcpServerListenContext listenContext(env, eventManager);
+    InitTcpServerListenContext(listenContext, "127.0.0.1", 0);
+    ASSERT_TRUE(SocketExec::ExecTcpServerListen(&listenContext));
+    EXPECT_GT(GetBoundPort(serverFd), 0);
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_EQ(eventManager->GetSocketFd(), -1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+/*
+ * 兼容性角度：getLocalAddress 在 listen 失败、尚未 close 时仍然可以取到本地地址，
+ * 只有在应用调用 close 释放 fd 之后才失败并抛异常。
+ */
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest004, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    TcpServerGetLocalAddressContext addressContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetLocalAddress(&addressContext));
+    EXPECT_FALSE(addressContext.IsNeedThrowException());
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+
+    TcpServerGetLocalAddressContext closedAddressContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerGetLocalAddress(&closedAddressContext));
+    EXPECT_TRUE(closedAddressContext.IsNeedThrowException());
+}
+
+/* 兼容性角度：close 已经释放过 fd 之后再 close 一次，返回 true 且不重复关闭 */
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest005, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_TRUE(IsFdClosed(serverFd));
+
+    TcpServerCloseContext secondCloseContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerClose(&secondCloseContext));
+    EXPECT_EQ(eventManager->GetSocketFd(), -1);
+}
+
+/* 基础功能角度：失败句柄 close 释放 fd 之后，同一个 EventManager 还能重新 listen 并收发连接 */
+/*
+ * 兼容性风险角度：fd 0 是合法 fd（守护进程 stdin 已关闭时 MakeTcpSocket 可能返回 0），
+ * 销号判据必须是 fd >= 0，否则 stale 清理会跳过 fd 0，泄漏重新出现。
+ * 这里直接在统一入口上验证 fd 0 的销号与关闭，以及负值不被关闭、重复关闭不会二次 close。
+ */
+HWTEST_F(SocketTest, TcpServerCloseFdZeroTest001, TestSize.Level2)
+{
+    auto eventManager = std::make_shared<EventManager>();
+
+    int savedStdin = dup(STDIN_FILENO);
+    ASSERT_GE(savedStdin, 0);
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(sock, 0);
+    ASSERT_GE(dup2(sock, STDIN_FILENO), 0);
+    close(sock);
+
+    eventManager->SetSocketFd(STDIN_FILENO);
+    EXPECT_FALSE(IsFdClosed(STDIN_FILENO));
+    EXPECT_TRUE(SocketExec::CloseSocketIfOwner(eventManager, STDIN_FILENO));
+    EXPECT_TRUE(IsFdClosed(STDIN_FILENO));
+    EXPECT_EQ(eventManager->GetSocketFd(), -1);
+
+    /* 负值不关闭，直接返回 false */
+    EXPECT_FALSE(SocketExec::CloseSocketIfOwner(eventManager, -1));
+    /* 已销号后再关同一个号：CAS 失败，不得二次 close */
+    EXPECT_FALSE(SocketExec::CloseSocketIfOwner(eventManager, STDIN_FILENO));
+
+    ASSERT_GE(dup2(savedStdin, STDIN_FILENO), 0);
+    close(savedStdin);
+}
+
+HWTEST_F(SocketTest, TcpServerListenFailCloseTest006, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int failedFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(failedFd, 0);
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_TRUE(IsFdClosed(failedFd));
+
+    int serverFd = CreateTcpServerSocket();
+    ASSERT_GE(serverFd, 0);
+    eventManager->SetSocketFd(serverFd);
+
+    TcpServerListenContext listenContext(env, eventManager);
+    InitTcpServerListenContext(listenContext, "127.0.0.1", 0);
+    ASSERT_TRUE(SocketExec::ExecTcpServerListen(&listenContext));
+    uint16_t port = GetBoundPort(serverFd);
+    ASSERT_GT(port, 0);
+
+    int clientFd = ConnectToServer("127.0.0.1", port);
+    ASSERT_GE(clientFd, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    TcpServerCloseContext closeAgainContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerClose(&closeAgainContext));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    close(clientFd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+/*
+ * 兼容性风险角度：应用在 listen 失败后往往会调 getSocketFd 自己处理句柄，
+ * 修复前后的返回值不同。修复后 close 过就是 -1，未修复时仍然拿到那个没人关闭的旧 fd。
+ */
+HWTEST_F(SocketTest, TcpServerGetSocketFdAfterCloseTest001, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    /* listen 失败、还没 close：登记号就是刚创建的 fd */
+    TcpServerGetSocketFdContext fdContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetSocketFd(&fdContext));
+    EXPECT_EQ(fdContext.GetSocketFd(), serverFd);
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_TRUE(IsFdClosed(serverFd));
+
+    /* 修复点：close 之后 fd 已置 -1，应用拿到 -1 就知道句柄没了 */
+    TcpServerGetSocketFdContext closedFdContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetSocketFd(&closedFdContext));
+    EXPECT_EQ(closedFdContext.GetSocketFd(), -1);
+
+    /* 再 close 一次不应复活登记号 */
+    TcpServerCloseContext secondCloseContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerClose(&secondCloseContext));
+    TcpServerGetSocketFdContext afterSecondFdContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetSocketFd(&afterSecondFdContext));
+    EXPECT_EQ(afterSecondFdContext.GetSocketFd(), -1);
+}
+
+/*
+ * 兼容性风险角度：close 之后 setExtraOptions 的错误码会变。
+ * listen 失败时没有 SocketConfig，修复前先卡在配置为空、错误码停在基值 2303100；
+ * 修复后 fd 已经是 -1，先卡在 EBADF，错误码变成 2303109，应用能区分句柄已释放。
+ */
+HWTEST_F(SocketTest, TcpServerSetExtraOptionsAfterCloseTest001, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    TcpServerSetExtraOptionsContext optionContext(env, eventManager);
+    optionContext.options_.SetReceiveBufferSize(2048);
+    EXPECT_FALSE(SocketExec::ExecTcpServerSetExtraOptions(&optionContext));
+    /* 2303100 = 套接口错误码基值，配置为空时错误号仍是 0 */
+    EXPECT_EQ(optionContext.GetErrorCode(), 2303100);
+    EXPECT_EQ(eventManager->GetSocketFd(), serverFd);
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_TRUE(IsFdClosed(serverFd));
+
+    TcpServerSetExtraOptionsContext closedOptionContext(env, eventManager);
+    closedOptionContext.options_.SetReceiveBufferSize(2048);
+    EXPECT_FALSE(SocketExec::ExecTcpServerSetExtraOptions(&closedOptionContext));
+    /* 2303109 = 2303100 + EBADF(9) */
+    EXPECT_EQ(closedOptionContext.GetErrorCode(), 2303109);
+}
+
+/*
+ * 兼容性风险角度：close 之后 getLocalAddress 的行为会变。
+ * listen 失败但 socket 还在时，getsockname 返回未绑定地址 0.0.0.0:0；
+ * 修复后 fd 已关闭，getsockname 返回 EBADF，应用侧收到 2301009 异常。
+ */
+HWTEST_F(SocketTest, TcpServerGetLocalAddressAfterCloseTest001, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateFailingListenServer(env, eventManager);
+    ASSERT_GE(serverFd, 0);
+
+    TcpServerGetLocalAddressContext addressContext(env, eventManager);
+    ASSERT_TRUE(SocketExec::ExecTcpServerGetLocalAddress(&addressContext));
+    EXPECT_FALSE(addressContext.IsNeedThrowException());
+    EXPECT_EQ(addressContext.localAddress_.GetPort(), 0);
+    EXPECT_EQ(addressContext.localAddress_.GetAddress(), std::string("0.0.0.0"));
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_TRUE(IsFdClosed(serverFd));
+
+    TcpServerGetLocalAddressContext closedAddressContext(env, eventManager);
+    EXPECT_FALSE(SocketExec::ExecTcpServerGetLocalAddress(&closedAddressContext));
+    EXPECT_TRUE(closedAddressContext.IsNeedThrowException());
+    /* 2301009 = 2301000 + EBADF(9) */
+    EXPECT_EQ(closedAddressContext.GetErrorCode(), 2301009);
+}
+
+/*
+ * 正例对照：listen 成功的那条路径上，这三个接口在 close 前后的表现不变，
+ * 避免把失败路径的关闭逻辑误扩到正常路径。
+ */
+HWTEST_F(SocketTest, TcpServerInterfacesOnListeningServerTest001, TestSize.Level2)
+{
+    napi_env env = nullptr;
+    auto eventManager = std::make_shared<EventManager>();
+    int serverFd = CreateTcpServerSocket();
+    ASSERT_GE(serverFd, 0);
+    eventManager->SetSocketFd(serverFd);
+
+    TcpServerListenContext listenContext(env, eventManager);
+    InitTcpServerListenContext(listenContext, "127.0.0.1", 0);
+    ASSERT_TRUE(SocketExec::ExecTcpServerListen(&listenContext));
+    uint16_t port = GetBoundPort(serverFd);
+    ASSERT_GT(port, 0);
+
+    TcpServerGetLocalAddressContext addressContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetLocalAddress(&addressContext));
+    EXPECT_EQ(addressContext.localAddress_.GetPort(), port);
+    EXPECT_EQ(addressContext.localAddress_.GetAddress(), std::string("127.0.0.1"));
+
+    TcpServerGetSocketFdContext fdContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerGetSocketFd(&fdContext));
+    EXPECT_EQ(fdContext.GetSocketFd(), serverFd);
+
+    TcpServerSetExtraOptionsContext optionContext(env, eventManager);
+    optionContext.options_.SetReceiveBufferSize(2048);
+    EXPECT_TRUE(SocketExec::ExecTcpServerSetExtraOptions(&optionContext));
+
+    TcpServerCloseContext closeContext(env, eventManager);
+    EXPECT_TRUE(SocketExec::ExecTcpServerClose(&closeContext));
+    EXPECT_EQ(eventManager->GetSocketFd(), -1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
 } // namespace
