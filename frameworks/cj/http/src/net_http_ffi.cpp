@@ -80,17 +80,20 @@ EXTERN_C_START
             SetUnknowError(ret);
             return ret;
         }
-        auto context = req->Request(std::string(url), opt, isInStream, CJLambda::Create(callback));
+        // Request 成功入队后 context 所有权已交给 worker 线程，此后不得再解引用；
+        // 权限/解析校验与错误信息已收敛到 Request 内部通过出参返回。
+        int32_t errorCode = 0;
+        std::string errorMessage;
+        auto context = req->Request(std::string(url), opt, isInStream, CJLambda::Create(callback),
+            errorCode, errorMessage);
+        if (errorCode != 0) {
+            ret.code = errorCode;
+            ret.data = MallocCString(errorMessage);
+            return ret;
+        }
         if (context == nullptr) {
             // curl initialize failed
             SetUnknowError(ret);
-            return ret;
-        }
-
-        if (context->IsPermissionDenied() || !context->IsParseOK()) {
-            ret.code = context->GetErrorCode();
-            ret.data = MallocCString(context->GetErrorMessage());
-            delete context;
             return ret;
         }
 

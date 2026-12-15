@@ -587,8 +587,10 @@ void RequestContext::SendResponse()
 }
 
 RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *ops, bool isInStream,
-    const std::function<void(CHttpResponse)> &respCallback)
+    const std::function<void(CHttpResponse)> &respCallback, int32_t &errorCode, std::string &errorMessage)
 {
+    errorCode = 0;
+    errorMessage.clear();
     if (!NetHttpClientExec::Initialize()) {
         return nullptr;
     }
@@ -607,13 +609,19 @@ RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *
     }
     if (!CommonUtils::HasInternetPermission()) {
         context->SetPermissionDenied(true);
-        return context;
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        delete context;
+        return nullptr;
     }
     context->options.SetRequestTime(GetNowTimeGMT());
     context->ParseParams(url, ops);
 
     if (!context->IsParseOK()) {
-        return context;
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        delete context;
+        return nullptr;
     }
     if (!NetHttpClientExec::ExecRequest(context)) {
         delete context;

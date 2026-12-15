@@ -194,7 +194,7 @@ class HttpRequestProxy : public OHOS::FFI::FFIData {
     DECL_TYPE(HttpRequestProxy, OHOS::FFI::FFIData);
 public:
     RequestContext* Request(std::string url, CHttpRequestOptions *ops, bool isInStream,
-        const std::function<void(CHttpResponse)> &respCallback);
+        const std::function<void(CHttpResponse)> &respCallback, int32_t &errorCode, std::string &errorMessage);
     RequestContext* RequestInStream(std::string url, CHttpRequestOptions *ops);
     void Destroy();
 
