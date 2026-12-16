@@ -21,7 +21,6 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
-#include <system_error>
 #include <unistd.h>
 
 #if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
@@ -761,13 +760,8 @@ static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, s
     }
     int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
     close(listenDupFd);
-    try {
-        std::thread th(AcceptHandler, connectFd, mgr, callback);
-        th.detach();
-    } catch (const std::system_error &e) {
-        NETSTACK_LOGE("create accept handler thread fail, err: %{public}s", e.what());
-        close(connectFd);
-    }
+    std::thread th(AcceptHandler, connectFd, mgr, callback);
+    th.detach();
 }
 
 static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventManager, LocalSocketServerManager *mgr,
