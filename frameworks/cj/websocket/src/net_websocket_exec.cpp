@@ -187,6 +187,15 @@ public:
         return data;
     }
 
+    // Service-thread startup contract: use the returned context only on the
+    // service thread, and only as the loop-local copy in RunService. context_
+    // is created before the thread spawns and is cleared solely by
+    // DestroyContext, which runs either on the service thread after the loop
+    // exits or in ExecConnect before any thread exists; Destroy only signals
+    // threadStop, wakes the loop and joins, so this naked read races with
+    // nobody. Never pass the result to lws APIs from other threads: taking
+    // mutexForLws_ here would not make it safer, because the pointer's use
+    // after return cannot be covered by the lock.
     lws_context *GetContext()
     {
         return context_;
