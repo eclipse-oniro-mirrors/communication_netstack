@@ -203,43 +203,74 @@ public:
 
     void SetLws(lws *wsi)
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
+        std::lock_guard<std::mutex> lock(mutexForLws_);
         if (wsi == nullptr) {
             NETSTACK_LOGD("set wsi nullptr");
         }
         wsi_ = wsi;
     }
 
-    void TriggerWritable()
+    // App threads never touch lws state directly: mark the pending writable
+    // request and wake the service loop with lws_cancel_service (the only lws
+    // API documented as safe from another thread). The service thread issues
+    // lws_callback_on_writable itself in FlushPendingWritable. Both the flag
+    // and the cancel happen under the lock so DestroyContext can never race a
+    // cancel on a dying context.
+    void RequestWritable()
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
-        if (wsi_ == nullptr) {
+        std::lock_guard<std::mutex> lock(mutexForLws_);
+        if (context_ == nullptr || wsi_ == nullptr) {
             NETSTACK_LOGE("wsi is nullptr, can not trigger");
             return;
         }
-        lws_callback_on_writable(wsi_);
+        writablePending_ = true;
+        lws_cancel_service(context_);
     }
 
-    // Serialized lws_service step: lws context APIs must never run concurrently.
-    int ServiceOnce()
+    // Wakes the service loop from app threads (e.g. after SetThreadStop):
+    // since lws >= 3.2 the service timeout is ignored and the loop sleeps in
+    // poll until an event is queued, so threadStop alone would only be
+    // observed once the ping/hangup timers fire.
+    void RequestCancel()
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
-        if (context_ == nullptr) {
-            return -1;
-        }
-        return lws_service(context_, 0);
-    }
-
-    // Destroys under the lock; recursive_mutex allows same-thread re-entry.
-    void DestroyContext()
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
+        std::lock_guard<std::mutex> lock(mutexForLws_);
         if (context_ == nullptr) {
             return;
         }
-        wsi_ = nullptr;
-        lws_context_destroy(context_);
-        context_ = nullptr;
+        lws_cancel_service(context_);
+    }
+
+    // Runs on the service thread right after lws_service returns, i.e. inside
+    // the lws single-threaded service context; lws_callback_on_writable is
+    // only ever issued here.
+    void FlushPendingWritable()
+    {
+        std::lock_guard<std::mutex> lock(mutexForLws_);
+        if (!writablePending_ || wsi_ == nullptr) {
+            return;
+        }
+        writablePending_ = false;
+        lws_callback_on_writable(wsi_);
+    }
+
+    // Nulls context_/wsi_ under the lock so RequestWritable/RequestCancel can
+    // never reach a dying context, then destroys outside the lock: the
+    // destroy callbacks re-enter SetLws and must not deadlock on the plain
+    // std::mutex.
+    void DestroyContext()
+    {
+        lws_context *context = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutexForLws_);
+            if (context_ == nullptr) {
+                return;
+            }
+            context = context_;
+            context_ = nullptr;
+            wsi_ = nullptr;
+            writablePending_ = false;
+        }
+        lws_context_destroy(context);
     }
 
     std::map<std::string, std::string> header;
@@ -261,13 +292,16 @@ private:
 
     std::mutex mutex_;
 
-    std::recursive_mutex mutexForLws_;
+    std::mutex mutexForLws_;
 
     lws_context *context_;
 
     std::queue<SendData> dataQueue_;
 
     lws *wsi_ = nullptr;
+
+    // Guarded by mutexForLws_; consumed by FlushPendingWritable.
+    bool writablePending_ = false;
 
     std::mutex threadExitMutex_;
 
@@ -423,7 +457,13 @@ void RunService(std::shared_ptr<WebSocketContext> webSocketContext)
         return;
     }
     while (res >= 0 && !webSocketContext->IsThreadStop()) {
-        res = webSocketContext->ServiceOnce();
+        // Same as the JS RunService: lws_service runs lock-free because since
+        // lws >= 3.2 it blocks in the internal poll and the timeout is
+        // ignored; holding mutexForLws_ here would stall app-thread
+        // send/close for whole poll periods. Cross-thread wakeups arrive via
+        // lws_cancel_service (RequestWritable/RequestCancel).
+        res = lws_service(context, 0);
+        webSocketContext->FlushPendingWritable();
     }
     webSocketContext->SetThreadStop(true);
     webSocketContext->DestroyContext();
@@ -512,7 +552,7 @@ bool NetWebSocketExec::ExecSend(WebSocketSendContext *context)
     }
     webSocketContext->Push(context->data, context->length, context->protocol);
     context->data = nullptr;
-    webSocketContext->TriggerWritable();
+    webSocketContext->RequestWritable();
     NETSTACK_LOGD("lws ts send success");
     return true;
 }
@@ -544,7 +584,7 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
         return false;
     }
     webSocketContext->Close(static_cast<lws_close_status>(context->code), context->reason);
-    webSocketContext->TriggerWritable();
+    webSocketContext->RequestWritable();
     NETSTACK_LOGI("ExecClose OK");
     return true;
 }
@@ -560,7 +600,9 @@ void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
     }
     webSocketContext->SetThreadStop(true);
     webSocketContext->Close(LWS_CLOSE_STATUS_NORMAL, "");
-    // No TriggerWritable here: lws APIs must not run concurrently with destroy.
+    // Wake the service loop so threadStop is observed promptly instead of
+    // waiting for the ping/hangup timers; skipped once the context is gone.
+    webSocketContext->RequestCancel();
     webSocketContext->WaitForThreadExit();
     // The service thread never touches the proxy, so detach here after exit.
     websocketProxy->SetWebSocketContext(nullptr);
