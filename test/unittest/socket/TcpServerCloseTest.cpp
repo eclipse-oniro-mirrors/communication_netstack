@@ -110,12 +110,13 @@ static bool IsFdClosed(int fd)
 /* accept 线程关闭监听 fd 是异步的，用有上限的轮询等它真正关掉，失败也算用例失败 */
 static bool WaitUntil(const std::function<bool()> &condition, int timeoutMs)
 {
+    constexpr int pollIntervalMs = 10;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline) {
         if (condition()) {
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(pollIntervalMs));
     }
     return condition();
 }
