@@ -215,10 +215,18 @@ void RequestContext::SetInterceptorRefs(const std::map<std::string, napi_ref> &i
     }
     interceptorRefs_.clear();
     napi_env env = GetEnv();
+    if (env == nullptr) {
+        // Without a valid env nothing can be cloned. Keep the request on the no-interceptor path, but say
+        // so explicitly: a dropped interceptor chain must not look the same as an empty one.
+        NETSTACK_LOGE("SetInterceptorRefs skipped, napi_env is nullptr, %{public}zu interceptor refs dropped",
+            interceptorRefs.size());
+        interceptor_ = std::make_unique<HttpInterceptor>(interceptorRefs_);
+        return;
+    }
     size_t createdCount = 0;
     size_t failedCount = 0;
     for (const auto &item : interceptorRefs) {
-        if (item.second == nullptr || env == nullptr) {
+        if (item.second == nullptr) {
             continue;
         }
         napi_value interceptorInstance = NapiUtils::GetReference(env, item.second);
@@ -238,7 +246,12 @@ void RequestContext::SetInterceptorRefs(const std::map<std::string, napi_ref> &i
             ++failedCount;
         }
     }
-    NETSTACK_LOGD("Interceptor refs cloned: created %{public}zu, failed %{public}zu", createdCount, failedCount);
+    if (failedCount > 0) {
+        NETSTACK_LOGE("Interceptor refs cloned with failures, created %{public}zu, failed %{public}zu of %{public}zu",
+            createdCount, failedCount, interceptorRefs.size());
+    } else {
+        NETSTACK_LOGD("Interceptor refs cloned: created %{public}zu, failed %{public}zu", createdCount, failedCount);
+    }
     interceptor_ = std::make_unique<HttpInterceptor>(interceptorRefs_);
 }
 

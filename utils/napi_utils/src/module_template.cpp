@@ -367,23 +367,47 @@ void DefineClassNew(napi_env env, napi_value exports, const std::initializer_lis
     NapiUtils::SetNamedProperty(env, exports, className, jsConstructor);
 }
 
+namespace {
+// Owns the interceptor references created by Apply() until they are handed over to the event manager.
+// Every early return keeps ownership, so the destructor releases them without a manual call per branch.
+class InterceptorRefsGuard {
+public:
+    InterceptorRefsGuard(napi_env env, const std::map<std::string, napi_ref> &refs) : env_(env), refs_(refs) {}
+
+    ~InterceptorRefsGuard()
+    {
+        if (handedOff_) {
+            return;
+        }
+        for (const auto &item : refs_) {
+            if (item.second != nullptr && env_ != nullptr) {
+                (void)napi_delete_reference(env_, item.second);
+            }
+        }
+    }
+
+    void HandOff()
+    {
+        handedOff_ = true;
+    }
+
+private:
+    napi_env env_ = nullptr;
+    const std::map<std::string, napi_ref> &refs_;
+    bool handedOff_ = false;
+};
+} // namespace
+
 napi_value InterceptorChainApply(
     napi_env env, napi_callback_info info, const std::map<std::string, napi_ref> &interceptorReferences)
 {
-    auto releaseInterceptorRefs = [env, &interceptorReferences]() {
-        for (const auto &item : interceptorReferences) {
-            if (item.second != nullptr && env != nullptr) {
-                (void)napi_delete_reference(env, item.second);
-            }
-        }
-    };
+    InterceptorRefsGuard refsGuard(env, interceptorReferences);
 
     size_t argCount = 1;
     napi_value args[1];
     napi_status status = napi_get_cb_info(env, info, &argCount, args, nullptr, nullptr);
     if (status != napi_ok) {
         NETSTACK_LOGE("InterceptorChainApply failed to get callback info, napi_status: %{public}d", status);
-        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
@@ -392,20 +416,20 @@ napi_value InterceptorChainApply(
     status = napi_unwrap(env, args[0], reinterpret_cast<void **>(&wrapper));
     if (status != napi_ok) {
         NETSTACK_LOGE("InterceptorChainApply failed to unwrap wrapper, napi_status: %{public}d", status);
-        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
 
     if (wrapper == nullptr) {
         NETSTACK_LOGE("InterceptorChainApply unwrap succeeded but wrapper is nullptr");
-        releaseInterceptorRefs();
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
     }
 
     NETSTACK_LOGD("InterceptorChainApply interceptor reference count: %{public}zu", interceptorReferences.size());
     wrapper->eventManager.ClearInterceptorRefs(env);
+    // Ownership moves to the event manager from here on, so the guard must no longer release these refs.
+    refsGuard.HandOff();
     wrapper->eventManager.interceptorRefs_ = interceptorReferences;
     return NapiUtils::GetBoolean(env, true);
 }
