@@ -2610,11 +2610,17 @@ bool ExecTcpServerListen(TcpServerListenContext *context)
         NETSTACK_LOGE("manager is null");
         return false;
     }
-    if (!manager->GetSocketConfig()) {
-        auto config = std::make_shared<SocketConfig>();
-        manager->SetSocketConfig(config);
+    {
+        // 建配置与登记监听 fd 在同一临界区完成：并发 listen 时后到者直接复用已建好的配置，
+        // 不会各建一份导致其中一方的监听 fd 丢登记；与 close、陈旧 fd 清理、句柄析构互斥。
+        std::unique_lock<std::shared_mutex> lock(manager->GetDataMutex());
+        auto config = manager->GetSocketConfig();
+        if (config == nullptr) {
+            config = std::make_shared<SocketConfig>();
+            manager->SetSocketConfig(config);
+        }
+        config->AddNewListenSocket(context->GetSocketFd());
     }
-    manager->GetSocketConfig()->AddNewListenSocket(context->GetSocketFd());
     NETSTACK_LOGI("listen success");
     std::thread serviceThread(AcceptRecvData, context->GetSocketFd(), nullptr, 0,
                               TcpMessageCallback(context->GetSharedManager()));
@@ -2655,27 +2661,92 @@ std::shared_ptr<SocketConfig> GetSharedConfig(const std::shared_ptr<EventManager
     return manager->GetSocketConfig();
 }
 
+bool CloseStaleListenSocket(const std::shared_ptr<EventManager> &manager)
+{
+    if (manager == nullptr) {
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> lock(manager->GetDataMutex());
+    int staleFd = manager->GetSocketFd();
+    if (staleFd < 0) {
+        return false;
+    }
+    auto config = manager->GetSocketConfig();
+    if (config != nullptr && config->IsListenSocket(staleFd)) {
+        // 监听集合里的 fd 有 accept 线程负责关闭，这里再 close 会双关
+        return false;
+    }
+    if (!CloseSocketIfOwner(manager, staleFd)) {
+        return false;
+    }
+    NETSTACK_LOGI("close stale listen fd %{public}d: not in listen set", staleFd);
+    return true;
+}
+
+void CloseListenSocketsOnFinalize(const std::shared_ptr<EventManager> &manager)
+{
+    if (manager == nullptr) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(manager->GetDataMutex());
+    int sock = manager->GetSocketFd();
+    if (sock < 0) {
+        return;
+    }
+    auto config = manager->GetSocketConfig();
+    if (config == nullptr) {
+        if (CloseSocketIfOwner(manager, sock)) {
+            NETSTACK_LOGI("finalize close listen fd %{public}d: listen never succeeded", sock);
+        }
+        return;
+    }
+    NETSTACK_LOGI("finalize close all listenfd");
+    if (!config->IsListenSocket(sock)) {
+        if (CloseSocketIfOwner(manager, sock)) {
+            NETSTACK_LOGI("finalize close stale listen fd %{public}d: not in listen set", sock);
+        }
+    }
+    manager->SetSocketFd(-1);
+    config->ShutdownAllSockets();
+}
+
 bool ExecTcpServerClose(TcpServerCloseContext *context)
 {
     if (!CommonUtils::HasInternetPermission()) {
         context->SetPermissionDenied(true);
         return false;
     }
+    auto manager = context->GetSharedManager();
+    if (manager == nullptr) {
+        NETSTACK_LOGE("ExecTcpServerClose manager is nullptr");
+        return false;
+    }
+    // 读登记号、判断监听集合、销号、close 在同一临界区完成，与陈旧 fd 清理、句柄析构互斥，
+    // 避免读到旧 fd 号后该号被别的线程关闭并复用、CAS 命中新登记误关新 fd。
+    std::unique_lock<std::shared_mutex> lock(manager->GetDataMutex());
     int sock = context->GetSocketFd();
     if (sock == -1) {
         NETSTACK_LOGI("TCPServer socket was closed before");
         return true;
     }
-    auto config = GetSharedConfig(context->GetSharedManager());
+    auto config = GetSharedConfig(manager);
     if (config == nullptr) {
         // listen 从未成功：此处释放 fd，但返回值保持 false，以维持 TCPServer.close() 对外的
         // 错误码 2301000 不变。不要改成 return true。
-        if (CloseSocketIfOwner(context->GetSharedManager(), sock)) {
+        if (CloseSocketIfOwner(manager, sock)) {
             NETSTACK_LOGI("close listen fd %{public}d: listen never succeeded", sock);
         }
         return false;
     }
+    bool listenSock = config->IsListenSocket(sock);
     config->ShutdownAllSockets();
+    if (!listenSock) {
+        // 曾经 listen 成功过（SocketConfig 已建），但本次登记的 fd 不在监听集合里：它是上一次
+        // listen 失败留下的 fd，没有 accept 线程持有，ShutdownAllSockets 不会关闭它。
+        if (CloseSocketIfOwner(manager, sock)) {
+            NETSTACK_LOGI("close listen fd %{public}d: last listen failed", sock);
+        }
+    }
     NETSTACK_LOGI("close all listenfd");
     context->SetSocketFd(-1);
     return true;

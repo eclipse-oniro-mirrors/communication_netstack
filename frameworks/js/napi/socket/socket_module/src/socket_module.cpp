@@ -199,19 +199,7 @@ void FinalizeTcpSocketServer(napi_env, void *data, void *)
     auto sharedManager = reinterpret_cast<std::shared_ptr<EventManager> *>(data);
     if (sharedManager != nullptr && *sharedManager != nullptr) {
         auto manager = *sharedManager;
-        std::shared_lock<std::shared_mutex> lock(manager->GetDataMutex());
-        int sock = manager->GetSocketFd();
-        if (sock >= 0) {
-            NETSTACK_LOGI("finalize close all listenfd");
-            auto config = SocketExec::GetSharedConfig(manager);
-            if (config != nullptr) {
-                manager->SetSocketFd(-1);
-                config->ShutdownAllSockets();
-            } else {
-                SocketExec::CloseSocketIfOwner(manager, sock);
-            }
-        }
-        lock.unlock();
+        SocketExec::CloseListenSocketsOnFinalize(manager);
         delete sharedManager;
     }
 }
@@ -379,11 +367,8 @@ static bool MakeTcpServerSocket(napi_env env, napi_value thisVal, TcpServerListe
         return false;
     }
     auto manager = context->GetSharedManager();
-    if (manager != nullptr && manager->GetSocketConfig() == nullptr) {
-        int staleFd = manager->GetSocketFd();
-        if (SocketExec::CloseSocketIfOwner(manager, staleFd)) {
-            NETSTACK_LOGI("close stale listen fd %{public}d: listen never succeeded", staleFd);
-        }
+    if (manager != nullptr) {
+        SocketExec::CloseStaleListenSocket(manager);
     }
     int sock = ExecCommonUtils::MakeTcpSocket(context->address_.GetSaFamily(), false);
     if (sock < 0) {

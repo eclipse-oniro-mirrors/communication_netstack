@@ -462,11 +462,13 @@ std::shared_ptr<Websocket::UserData> EventManager::GetWebSocketUserData()
 
 void EventManager::SetSocketConfig(const std::shared_ptr<Socket::SocketExec::SocketConfig> &config)
 {
+    std::unique_lock<std::shared_mutex> lock(socketConfigMutex_);
     socketConfig_ = config;
 }
 
 std::shared_ptr<Socket::SocketExec::SocketConfig> EventManager::GetSocketConfig()
 {
+    std::shared_lock<std::shared_mutex> lock(socketConfigMutex_);
     return socketConfig_;
 }
 
