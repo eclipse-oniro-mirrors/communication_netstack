@@ -337,7 +337,15 @@ void RequestContext::Destroy()
 
 bool RequestContext::IsDestroyed() const
 {
-    return isDestroyed_;
+    if (isDestroyed_.load()) {
+        return true;
+    }
+    return destroyedFlag_ != nullptr && destroyedFlag_->load();
+}
+
+void RequestContext::SetDestroyFlag(const std::shared_ptr<std::atomic<bool>> &flag)
+{
+    destroyedFlag_ = flag;
 }
 
 bool RequestContext::IsRootCaVerified() const
@@ -578,8 +586,11 @@ void RequestContext::SendResponse()
     respCallback(resp);
 }
 
-RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *ops, bool isInStream)
+RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *ops, bool isInStream,
+    const std::function<void(CHttpResponse)> &respCallback, int32_t &errorCode, std::string &errorMessage)
 {
+    errorCode = 0;
+    errorMessage.clear();
     if (!NetHttpClientExec::Initialize()) {
         return nullptr;
     }
@@ -588,18 +599,29 @@ RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *
     if (context == nullptr) {
         return nullptr;
     }
-    if (!CommonUtils::HasInternetPermission()) {
-        context->SetPermissionDenied(true);
-        return context;
-    }
-    context->options.SetRequestTime(GetNowTimeGMT());
+    // 在请求入队（ExecRequest 内部起 worker）之前设置回调与销毁标记，
+    // 避免 worker 线程先于回调赋值执行 SendResponse 导致并发访问 std::function。
+    context->respCallback = respCallback;
+    context->SetDestroyFlag(destroyedFlag_);
     if (isInStream) {
         context->EnableRequestInStream();
+        context->streamingCallback = callbacks;
     }
+    if (!CommonUtils::HasInternetPermission()) {
+        context->SetPermissionDenied(true);
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        delete context;
+        return nullptr;
+    }
+    context->options.SetRequestTime(GetNowTimeGMT());
     context->ParseParams(url, ops);
 
     if (!context->IsParseOK()) {
-        return context;
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        delete context;
+        return nullptr;
     }
     if (!NetHttpClientExec::ExecRequest(context)) {
         delete context;
@@ -611,14 +633,11 @@ RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *
 void HttpRequestProxy::Destroy()
 {
     isDestroyed = true;
-
-    // clear funcs
-    callbacks->headersReceive.clear();
-    callbacks->headersReceiveOnce.clear();
-    callbacks->dataReceive.clear();
-    callbacks->dataEnd.clear();
-    callbacks->dataReceiveProgress.clear();
-    callbacks->dataSendProgress.clear();
+    // 先置位共享销毁标记，让 curl worker 线程在访问回调前即可感知销毁；
+    // 这里不再清空 callbacks，避免与 worker 线程的并发遍历产生未定义行为。
+    if (destroyedFlag_ != nullptr) {
+        destroyedFlag_->store(true);
+    }
 }
 
 } // namespace OHOS::NetStack::Http

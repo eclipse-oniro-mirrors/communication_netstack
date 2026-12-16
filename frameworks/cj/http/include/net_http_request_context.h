@@ -47,6 +47,8 @@ struct LoadBytes {
 };
 
 struct RequestCallback {
+    // 保护回调容器的增删（CJ_On*/CJ_Off*）与 worker 线程遍历，避免并发读写。
+    std::mutex mtx;
     std::vector<std::function<void(CArrString)>> headersReceive;
     std::vector<std::function<void(CArrString)>> headersReceiveOnce;
     std::vector<std::function<void(CArrUI8)>> dataReceive;
@@ -133,6 +135,8 @@ public:
 
     bool IsDestroyed() const;
 
+    void SetDestroyFlag(const std::shared_ptr<std::atomic<bool>> &flag);
+
     void SendResponse();
 
     bool IsRootCaVerified() const;
@@ -171,6 +175,8 @@ private:
     bool requestOK_ = false;
     bool permissionDenied_ = false;
     std::atomic<bool> isDestroyed_ { false };
+    // 与 HttpRequestProxy 共享的销毁标记，proxy 被 destroy 时置位
+    std::shared_ptr<std::atomic<bool>> destroyedFlag_ { nullptr };
     bool isRootCaVerified_ = false;
     bool isRootCaVerifiedOk_ = false;
     std::string pinnedPubkey_;
@@ -187,13 +193,16 @@ private:
 class HttpRequestProxy : public OHOS::FFI::FFIData {
     DECL_TYPE(HttpRequestProxy, OHOS::FFI::FFIData);
 public:
-    RequestContext* Request(std::string url, CHttpRequestOptions *ops, bool isInStream);
+    RequestContext* Request(std::string url, CHttpRequestOptions *ops, bool isInStream,
+        const std::function<void(CHttpResponse)> &respCallback, int32_t &errorCode, std::string &errorMessage);
     RequestContext* RequestInStream(std::string url, CHttpRequestOptions *ops);
     void Destroy();
 
     std::shared_ptr<RequestCallback> callbacks = std::make_shared<RequestCallback>();
 
     std::atomic<bool> isDestroyed { false };
+    // 与 RequestContext 共享的销毁标记，Destroy() 中置位，worker 线程据此停止回调
+    std::shared_ptr<std::atomic<bool>> destroyedFlag_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 }
