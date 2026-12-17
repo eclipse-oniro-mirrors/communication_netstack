@@ -17,6 +17,8 @@
 
 #include <atomic>
 #include <memory>
+#include <new>
+#include <pthread.h>
 #include <queue>
 #include <thread>
 #include <unistd.h>
@@ -100,13 +102,18 @@ public:
 
     ~WebSocketContext()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        while (!dataQueue_.empty()) {
-            if (dataQueue_.front().data != nullptr) {
-                free(dataQueue_.front().data);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!dataQueue_.empty()) {
+                if (dataQueue_.front().data != nullptr) {
+                    free(dataQueue_.front().data);
+                }
+                dataQueue_.pop();
             }
-            dataQueue_.pop();
         }
+        // Safety net: destroy any residual lws context missed by RunService
+        // and ExecConnect's failure cleanup.
+        DestroyContext();
     }
 
     bool IsClosed()
@@ -528,14 +535,47 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
         return false;
     }
-    std::thread serviceThread(RunService, webSocketContext);
+    // std::thread is unusable here: the gate build uses -fno-exceptions, so
+    // a failed construction would abort the process instead of throwing.
+    auto *threadArgs = new (std::nothrow) std::shared_ptr<WebSocketContext>(webSocketContext);
+    if (threadArgs == nullptr) {
+        NETSTACK_LOGE("websocket service thread args alloc failed");
+        webSocketContext->DestroyContext();
+        websocketProxy->SetWebSocketContext(nullptr);
+        webSocketContext->NotifyThreadExit();
+        context->SetErrorCode(-1);
+        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
+        return false;
+    }
+    pthread_t servicePthread = 0;
+    int err = pthread_create(
+        &servicePthread, nullptr,
+        [](void *arg) -> void * {
+            auto *serviceContext = static_cast<std::shared_ptr<WebSocketContext> *>(arg);
+            RunService(*serviceContext);
+            delete serviceContext;
+            return nullptr;
+        },
+        threadArgs);
+    if (err != 0) {
+        NETSTACK_LOGE("websocket service thread create failed: %{public}d", err);
+        delete threadArgs;
+        webSocketContext->DestroyContext();
+        websocketProxy->SetWebSocketContext(nullptr);
+        webSocketContext->NotifyThreadExit();
+        // Report after the cleanup (same as the connect failure path): the
+        // FFI result ignores ExecConnect's return, so CJ needs this event.
+        context->SetErrorCode(-1);
+        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
+        return false;
+    }
 
 #if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
     pthread_setname_np(WEBSOCKET_CLIENT_THREAD_RUN);
 #else
-    pthread_setname_np(serviceThread.native_handle(), WEBSOCKET_CLIENT_THREAD_RUN);
+    pthread_setname_np(servicePthread, WEBSOCKET_CLIENT_THREAD_RUN);
 #endif
-    serviceThread.detach();
+    pthread_detach(servicePthread);
     return true;
 }
 
