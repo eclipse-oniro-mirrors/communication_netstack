@@ -590,8 +590,8 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
         return false;
     }
 
-    if (webSocketContext->IsClosed() || webSocketContext->IsThreadStop()) {
-        NETSTACK_LOGE("session has been closed or stopped");
+    if (webSocketContext->IsClosed()) {
+        NETSTACK_LOGE("connection has been closed");
         return false;
     }
     webSocketContext->Close(static_cast<lws_close_status>(context->code), context->reason);
