@@ -756,6 +756,7 @@ static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, s
     int listenFd = eventManager->GetSocketFd();
     int listenDupFd = listenFd >= 0 ? dup(listenFd) : -1;
     if (listenDupFd < 0) {
+        NETSTACK_LOGE("dup listen fd failed, fd: %{public}d, errno: %{public}d", listenFd, errno);
         return;
     }
     int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
