@@ -95,7 +95,8 @@ time_t HttpCacheRequest::GetMaxAgeSeconds() const
         return INVALID_TIME;
     }
 
-    return std::strtol(maxAge_.c_str(), nullptr, DECIMAL);
+    time_t seconds = std::strtol(maxAge_.c_str(), nullptr, DECIMAL);
+    return seconds >= 0 ? seconds : INVALID_TIME;
 }
 
 time_t HttpCacheRequest::GetMaxStaleSeconds() const
@@ -104,7 +105,8 @@ time_t HttpCacheRequest::GetMaxStaleSeconds() const
         return INVALID_TIME;
     }
 
-    return std::strtol(maxStale_.c_str(), nullptr, DECIMAL);
+    time_t seconds = std::strtol(maxStale_.c_str(), nullptr, DECIMAL);
+    return seconds >= 0 ? seconds : INVALID_TIME;
 }
 
 time_t HttpCacheRequest::GetMinFreshSeconds() const
@@ -112,7 +114,8 @@ time_t HttpCacheRequest::GetMinFreshSeconds() const
     if (minFresh_.empty()) {
         return INVALID_TIME;
     }
-    return std::strtol(minFresh_.c_str(), nullptr, DECIMAL);
+    time_t seconds = std::strtol(minFresh_.c_str(), nullptr, DECIMAL);
+    return seconds >= 0 ? seconds : INVALID_TIME;
 }
 
 bool HttpCacheRequest::IsNoCache() const
