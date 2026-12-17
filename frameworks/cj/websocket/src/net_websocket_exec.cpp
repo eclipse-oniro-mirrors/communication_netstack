@@ -152,7 +152,9 @@ public:
     }
 
     // No wait if no service thread exists or Destroy runs on the service
-    // thread itself; ExecConnect's failure cleanup releases other waiters.
+    // thread itself (avoids a self-deadlock on mid-dispatch CJ
+    // finalization). Safe only because the CJ side does not finalize the
+    // proxy synchronously inside a websocket callback.
     void WaitForThreadExit()
     {
         std::unique_lock<std::mutex> lock(threadExitMutex_);
@@ -600,6 +602,9 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
     return true;
 }
 
+// Called from ~CJWebsocketProxy on the thread dropping the last CJ
+// reference; on the service thread the wait below early-returns (see
+// WaitForThreadExit).
 void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
 {
     if (websocketProxy == nullptr) {
