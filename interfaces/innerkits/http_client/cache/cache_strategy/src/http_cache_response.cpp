@@ -138,7 +138,8 @@ time_t HttpCacheResponse::GetMaxAgeSeconds() const
     if (maxAge_.empty()) {
         return INVALID_TIME;
     }
-    return std::strtol(maxAge_.c_str(), nullptr, DECIMAL);
+    time_t seconds = std::strtol(maxAge_.c_str(), nullptr, DECIMAL);
+    return seconds >= 0 ? seconds : INVALID_TIME;
 }
 
 time_t HttpCacheResponse::GetSMaxAgeSeconds() const
@@ -146,7 +147,8 @@ time_t HttpCacheResponse::GetSMaxAgeSeconds() const
     if (sMaxAge_.empty()) {
         return INVALID_TIME;
     }
-    return std::strtol(sMaxAge_.c_str(), nullptr, DECIMAL);
+    time_t seconds = std::strtol(sMaxAge_.c_str(), nullptr, DECIMAL);
+    return seconds >= 0 ? seconds : INVALID_TIME;
 }
 
 time_t HttpCacheResponse::GetResponseTime() const
