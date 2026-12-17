@@ -86,6 +86,17 @@ public:
         return fdSet;
     }
 
+    /*
+     * 判断该登记号是否仍是监听集合里的监听 socket。listen 失败后留在 manager 上的 fd 不会
+     * 进入监听集合，close 与析构路径靠这个判据区分"有 accept 线程负责关闭的监听 fd"和
+     * "只能由调用线程销号关闭的遗留 fd"。
+     */
+    bool IsListenSocket(int listenFd)
+    {
+        std::set<int> fdSet;
+        return tcpClients_.Find(listenFd, fdSet);
+    }
+
     void RemoveServerSocket(int listenFd)
     {
         tcpExtraOptions_.Erase(listenFd);
@@ -109,6 +120,37 @@ private:
 void NotifyRegisterEvent();
 
 std::shared_ptr<SocketConfig> GetSharedConfig(const std::shared_ptr<EventManager> &manager);
+
+/*
+ * 关闭前按属主纪律销号：CAS 成功才 close，避免与 finalize、close() 等路径并发双关。
+ * fd 0 是合法 fd（见 event_manager.h 的约定），因此判据用 fd >= 0 而不是 fd > 0。
+ *
+ * 并发契约：CAS（manager->SetSocketFdIfEqual）先把登记号置 -1，再 close，两步之间不释放
+ * 对登记号的独占，并发方读到的登记号已经是 -1，不会重复关闭同一个 fd 号。需要把"读登记号
+ * 到关闭"整段串起来的调用方，自己持有 manager->GetDataMutex()，ExecTcpServerClose、
+ * CloseStaleListenSocket、CloseListenSocketsOnFinalize 都遵守这个约定。
+ *
+ * close 失败只记日志、不补登记重试：CAS 成功说明登记号已销掉，重试关闭同一个号可能误关
+ * 已经复用给其他线程的新 fd。Linux 上 close 返回错误时 fd 一般已经释放，残留风险只有
+ * "close 返回 EINTR 但 fd 未释放"这一种，概率远低于误关复用号。
+ */
+bool CloseSocketIfOwner(const std::shared_ptr<EventManager> &manager, int fd);
+
+/*
+ * 回收登记在 manager 上、但已经不在 SocketConfig 监听集合里的陈旧 fd：listen 失败留下的 fd
+ * 没有 accept 线程负责关闭，只能在这里销号并 close。登记号仍在监听集合里时不碰它，该 fd 由
+ * AcceptRecvData 线程在 accept 失败退出时关闭，这里再 close 会双关。
+ * 内部持有 manager->GetDataMutex() 完成读登记号、判断、销号与关闭。
+ * 返回 true 表示确实清理并关闭了一个陈旧 fd。
+ */
+bool CloseStaleListenSocket(const std::shared_ptr<EventManager> &manager);
+
+/*
+ * TCPServer 句柄 finalize 时的 fd 回收：监听集合里的 fd 全部 shutdown，由各自的 accept 线程
+ * 关闭；登记号不在监听集合里（listen 失败遗留）时销号并 close，最后把登记号复位为 -1。
+ * 内部持有 manager->GetDataMutex()。
+ */
+void CloseListenSocketsOnFinalize(const std::shared_ptr<EventManager> &manager);
 
 /* async work execute */
 bool ExecUdpBind(BindContext *context);

@@ -196,6 +196,7 @@ private:
     std::atomic_bool isReuseAddr_ = false;
     std::shared_mutex webSocketUserDataMutex_;
     std::shared_ptr<Websocket::UserData> webSocketUserData_;
+    std::shared_mutex socketConfigMutex_;
     std::shared_ptr<Socket::SocketExec::SocketConfig> socketConfig_ = nullptr;
     std::shared_ptr<Socks5::Socks5Instance> proxyData_;
     std::shared_mutex dataServerQueueMutex_;

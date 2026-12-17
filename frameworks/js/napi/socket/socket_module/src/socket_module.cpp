@@ -199,19 +199,7 @@ void FinalizeTcpSocketServer(napi_env, void *data, void *)
     auto sharedManager = reinterpret_cast<std::shared_ptr<EventManager> *>(data);
     if (sharedManager != nullptr && *sharedManager != nullptr) {
         auto manager = *sharedManager;
-        std::shared_lock<std::shared_mutex> lock(manager->GetDataMutex());
-        int sock = manager->GetSocketFd();
-        if (sock >= 0) {
-            NETSTACK_LOGI("finalize close all listenfd");
-            manager->SetSocketFd(-1);
-            auto config = SocketExec::GetSharedConfig(manager);
-            if (config != nullptr) {
-                config->ShutdownAllSockets();
-            } else {
-                close(sock);
-            }
-        }
-        lock.unlock();
+        SocketExec::CloseListenSocketsOnFinalize(manager);
         delete sharedManager;
     }
 }
@@ -377,6 +365,10 @@ static bool MakeTcpServerSocket(napi_env env, napi_value thisVal, TcpServerListe
     if (!CommonUtils::HasInternetPermission()) {
         context->SetPermissionDenied(true);
         return false;
+    }
+    auto manager = context->GetSharedManager();
+    if (manager != nullptr) {
+        SocketExec::CloseStaleListenSocket(manager);
     }
     int sock = ExecCommonUtils::MakeTcpSocket(context->address_.GetSaFamily(), false);
     if (sock < 0) {

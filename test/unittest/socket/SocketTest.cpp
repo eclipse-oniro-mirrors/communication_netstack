@@ -17,6 +17,7 @@
 #include "gtest/gtest.h"
 #include <atomic>
 #include <cerrno>
+#include <dirent.h>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -2201,4 +2202,4 @@ HWTEST_F(SocketTest, ExecCloseStaleFdNoResetTest013, TestSize.Level1)
     close(fds[1]);
 }
 
-} // namespace
+}
