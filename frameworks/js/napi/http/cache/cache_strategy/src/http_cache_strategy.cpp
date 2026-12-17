@@ -111,7 +111,7 @@ int64_t HttpCacheStrategy::CacheResponseAgeMillis()
     resident_time = now - response_time;
     current_age = corrected_initial_age + resident_time; */
 
-    int64_t age = std::max<int64_t>(0, cacheResponse_.GetAgeSeconds());
+    int64_t age = std::min(std::max<int64_t>(0, cacheResponse_.GetAgeSeconds()), MAX_TIME_SECONDS);
     int64_t dateTime = std::max<int64_t>(0, cacheResponse_.GetDate());
     int64_t nowTime = std::max<int64_t>(0, HttpTime::GetNowTimeSeconds());
     int64_t requestTime = std::max<int64_t>(0, cacheResponse_.GetRequestTime());
@@ -121,12 +121,12 @@ int64_t HttpCacheStrategy::CacheResponseAgeMillis()
                   static_cast<long long>(age), static_cast<long long>(dateTime), static_cast<long long>(nowTime),
                   static_cast<long long>(requestTime), static_cast<long long>(responseTime));
 
-    int64_t apparentAge = std::max<int64_t>(0, responseTime - dateTime);
-    int64_t responseDelay = std::max<int64_t>(0, responseTime - requestTime);
-    int64_t correctedAgeValue = age + responseDelay;
-    int64_t correctedInitialAge = std::max<int64_t>(apparentAge, correctedAgeValue);
+    int64_t apparentAge = std::min(std::max<int64_t>(0, responseTime - dateTime), MAX_TIME_SECONDS);
+    int64_t responseDelay = std::min(std::max<int64_t>(0, responseTime - requestTime), MAX_TIME_SECONDS);
+    int64_t correctedAgeValue = std::min(age + responseDelay, MAX_TIME_SECONDS);
+    int64_t correctedInitialAge = std::max(apparentAge, correctedAgeValue);
 
-    int64_t residentTime = std::max<int64_t>(0, nowTime - responseTime);
+    int64_t residentTime = std::min(std::max<int64_t>(0, nowTime - responseTime), MAX_TIME_SECONDS);
 
     int64_t totalAge = std::min<int64_t>(correctedInitialAge + residentTime, MAX_TIME_SECONDS);
     return totalAge * CONVERT_TO_MILLISECONDS;
@@ -180,7 +180,7 @@ int64_t HttpCacheStrategy::ComputeFreshnessLifetimeMillis()
     }
 
     NETSTACK_LOGI("lifeTime=%{public}lld", static_cast<long long>(lifeTime));
-    return std::min<int64_t>(lifeTime, MAX_TIME_SECONDS) * CONVERT_TO_MILLISECONDS;
+    return std::max<int64_t>(0, std::min<int64_t>(lifeTime, MAX_TIME_SECONDS)) * CONVERT_TO_MILLISECONDS;
 }
 
 void HttpCacheStrategy::UpdateRequestHeader(const std::string &etag,
