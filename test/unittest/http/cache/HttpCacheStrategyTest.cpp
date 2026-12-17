@@ -838,4 +838,47 @@ HWTEST_F(HttpCacheStrategyTest, couldUseCachePostMethodWithRangeHeader, testing:
     HttpCacheStrategy cacheStrategy(requestOptions);
     EXPECT_FALSE(cacheStrategy.CouldUseCache());
 }
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithHugeClampedValues, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control",
+                             "max-age=9223372036854775, min-fresh=9223372036854775, max-stale=9223372036854775");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775";
+    responseHeader["age"] = "9223372036854775";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, STALE);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithHugeMaxAgeFreshContent, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control", "max-age=9223372036854775");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775";
+    responseHeader["age"] = "1";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, FRESH);
+}
 } // namespace
