@@ -445,7 +445,6 @@ bool NetWebSocketExec::CreatConnectInfo(WebSocketConnectContext *context,
     if (lws_client_connect_via_info(&connectInfo) == nullptr) {
         NETSTACK_LOGI("ExecConnect websocket connect failed");
         context->SetErrorCode(-1);
-        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
         return false;
     }
     return true;
@@ -522,6 +521,9 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         websocketProxy->SetWebSocketContext(nullptr);
         // No service thread here: release a Destroy waiting on threadExited_.
         webSocketContext->NotifyThreadExit();
+        // Report after the cleanup: a proxy finalized inside the callback
+        // re-enters Destroy safely (context detached, threadExited_ set).
+        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
         return false;
     }
     std::thread serviceThread(RunService, webSocketContext);
