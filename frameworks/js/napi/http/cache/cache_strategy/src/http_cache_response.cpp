@@ -143,7 +143,7 @@ time_t HttpCacheResponse::GetAgeSeconds() const
 time_t HttpCacheResponse::GetMaxAgeSeconds() const
 {
     time_t seconds = 0;
-    if (String2Time(maxAge_, seconds)) {
+    if (String2Time(maxAge_, seconds) && seconds >= 0) {
         return seconds;
     }
     return INVALID_TIME;
@@ -152,7 +152,7 @@ time_t HttpCacheResponse::GetMaxAgeSeconds() const
 time_t HttpCacheResponse::GetSMaxAgeSeconds() const
 {
     time_t seconds = 0;
-    if (String2Time(sMaxAge_, seconds)) {
+    if (String2Time(sMaxAge_, seconds) && seconds >= 0) {
         return seconds;
     }
     return INVALID_TIME;
