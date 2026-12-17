@@ -135,7 +135,7 @@ private:
     RequestInterceptor cacheCheckedInterceptorCallback_ = nullptr;
     RequestInterceptor connectNetworkInterceptorCallback_ = nullptr;
 
-    void SetInterceptorRefs(std::map<std::string, napi_ref> interceptorRefs);
+    void SetInterceptorRefs(const std::map<std::string, napi_ref> &interceptorRefs);
 
     void SetInitialRequestInterceptor();
     void SetRedirectionInterceptor();

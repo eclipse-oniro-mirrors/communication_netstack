@@ -262,6 +262,19 @@ public:
         shareHandle_.reset();
     }
 
+    // Releases the references registered by the last InterceptorChainApply. The env must be the
+    // one that created them and still alive, and every call must run on the JS thread: apply,
+    // destroy, the CreateHttp finalizer and the ~RequestContext path all run there.
+    void ClearInterceptorRefs(napi_env env)
+    {
+        for (const auto &item : interceptorRefs_) {
+            if (item.second != nullptr && env != nullptr) {
+                (void)napi_delete_reference(env, item.second);
+            }
+        }
+        interceptorRefs_.clear();
+    }
+
     std::map<std::string, napi_ref> interceptorRefs_;
     bool enableAutoCookie_ = false;
 

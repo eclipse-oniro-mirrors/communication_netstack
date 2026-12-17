@@ -207,8 +207,51 @@ void RequestContext::ParseParams(napi_value *params, size_t paramsCount)
 #if ENABLE_HTTP_INTERCEPT
 void RequestContext::SetInterceptorRefs(const std::map<std::string, napi_ref> &interceptorRefs)
 {
+    // Release the refs created by the previous call, then clone the ones apply() registered.
+    for (const auto &item : interceptorRefs_) {
+        if (item.second != nullptr && GetEnv() != nullptr) {
+            NapiUtils::DeleteReference(GetEnv(), item.second);
+        }
+    }
     interceptorRefs_.clear();
-    interceptorRefs_ = interceptorRefs;
+    napi_env env = GetEnv();
+    if (env == nullptr) {
+        // Without a valid env nothing can be cloned. Keep the request on the no-interceptor path, but say
+        // so explicitly: a dropped interceptor chain must not look the same as an empty one.
+        NETSTACK_LOGE("SetInterceptorRefs skipped, napi_env is nullptr, %{public}zu interceptor refs dropped",
+            interceptorRefs.size());
+        interceptor_ = std::make_unique<HttpInterceptor>(interceptorRefs_);
+        return;
+    }
+    size_t createdCount = 0;
+    size_t failedCount = 0;
+    for (const auto &item : interceptorRefs) {
+        if (item.second == nullptr) {
+            continue;
+        }
+        napi_value interceptorInstance = NapiUtils::GetReference(env, item.second);
+        if (interceptorInstance == nullptr) {
+            NETSTACK_LOGE("Failed to get interceptor instance of type %{public}s", item.first.c_str());
+            ++failedCount;
+            continue;
+        }
+        napi_ref ownRef = nullptr;
+        napi_status status = napi_create_reference(env, interceptorInstance, 1, &ownRef);
+        if (status == napi_ok) {
+            interceptorRefs_[item.first] = ownRef;
+            ++createdCount;
+        } else {
+            NETSTACK_LOGE("Failed to create reference for interceptor of type %{public}s, napi_status: %{public}d",
+                item.first.c_str(), status);
+            ++failedCount;
+        }
+    }
+    if (failedCount > 0) {
+        NETSTACK_LOGE("Interceptor refs cloned with failures, created %{public}zu, failed %{public}zu of %{public}zu",
+            createdCount, failedCount, interceptorRefs.size());
+    } else {
+        NETSTACK_LOGD("Interceptor refs cloned: created %{public}zu, failed %{public}zu", createdCount, failedCount);
+    }
     interceptor_ = std::make_unique<HttpInterceptor>(interceptorRefs_);
 }
 
@@ -1004,6 +1047,14 @@ curl_slist *RequestContext::GetCurlHostList()
 
 RequestContext::~RequestContext()
 {
+#if ENABLE_HTTP_INTERCEPT
+    for (const auto &item : interceptorRefs_) {
+        if (item.second != nullptr && GetEnv() != nullptr) {
+            NapiUtils::DeleteReference(GetEnv(), item.second);
+        }
+    }
+    interceptorRefs_.clear();
+#endif
     trace_.Finish();
     if (validationCallbackTsfn_ != nullptr) {
         napi_release_threadsafe_function(validationCallbackTsfn_, napi_tsfn_abort);

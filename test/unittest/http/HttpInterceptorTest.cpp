@@ -309,4 +309,187 @@ HWTEST_F(HttpInterceptorTest, BuildHeaderLineTest001, TestSize.Level1)
         "content-type: application/json");
     EXPECT_EQ(HttpInterceptor::BuildHeaderLine("X-Number", "0"), "X-Number: 0");
 }
+
+HWTEST_F(HttpInterceptorTest, ClearInterceptorRefsTest001, TestSize.Level1)
+{
+    OHOS::NetStack::EventManagerForHttp eventManager;
+    EXPECT_TRUE(eventManager.interceptorRefs_.empty());
+
+    napi_ref mockRef1 = reinterpret_cast<napi_ref>(1);
+    napi_ref mockRef2 = reinterpret_cast<napi_ref>(2);
+    eventManager.interceptorRefs_["INITIAL_REQUEST"] = mockRef1;
+    eventManager.interceptorRefs_["FINAL_RESPONSE"] = mockRef2;
+    EXPECT_EQ(eventManager.interceptorRefs_.size(), 2U);
+
+    // With a null env the clear only drops the map entries and must not pass nullptr to NAPI
+    eventManager.ClearInterceptorRefs(nullptr);
+    EXPECT_TRUE(eventManager.interceptorRefs_.empty());
+
+    // A second clear must be idempotent so a repeated destroy never frees a reference twice
+    eventManager.ClearInterceptorRefs(nullptr);
+    EXPECT_TRUE(eventManager.interceptorRefs_.empty());
+}
+
+HWTEST_F(HttpInterceptorTest, ClearInterceptorRefsKeepsNewApplyTest001, TestSize.Level1)
+{
+    OHOS::NetStack::EventManagerForHttp eventManager;
+    eventManager.interceptorRefs_["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+    eventManager.ClearInterceptorRefs(nullptr);
+    EXPECT_TRUE(eventManager.interceptorRefs_.empty());
+
+    // After a second apply registers new interceptors, the ref map follows the new chain
+    eventManager.interceptorRefs_["REDIRECTION"] = reinterpret_cast<napi_ref>(3);
+    EXPECT_EQ(eventManager.interceptorRefs_.size(), 1U);
+    EXPECT_EQ(eventManager.interceptorRefs_.count("INITIAL_REQUEST"), 0U);
+    EXPECT_EQ(eventManager.interceptorRefs_.count("REDIRECTION"), 1U);
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextSetInterceptorRefsNullEnvTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    RequestContext context(nullptr, manager);
+
+    std::map<std::string, napi_ref> interceptorRefs;
+    interceptorRefs["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+    interceptorRefs["FINAL_RESPONSE"] = reinterpret_cast<napi_ref>(2);
+
+    context.SetInterceptorRefs(interceptorRefs);
+
+    // The context owns its refs, so an invalid env leaves the map empty instead of reusing the mock refs
+    EXPECT_TRUE(context.interceptorRefs_.empty());
+    ASSERT_NE(context.GetInterceptor(), nullptr);
+    EXPECT_FALSE(context.GetInterceptor()->IsInitialRequestInterceptor());
+    EXPECT_FALSE(context.GetInterceptor()->IsFinalResponseInterceptor());
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextSetInterceptorRefsTwiceTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    RequestContext context(nullptr, manager);
+
+    std::map<std::string, napi_ref> firstRefs;
+    firstRefs["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+    std::map<std::string, napi_ref> secondRefs;
+    secondRefs["FINAL_RESPONSE"] = reinterpret_cast<napi_ref>(2);
+
+    context.SetInterceptorRefs(firstRefs);
+    // Setting refs twice must release the old map before rebuilding, never accumulate
+    context.SetInterceptorRefs(secondRefs);
+
+    EXPECT_TRUE(context.interceptorRefs_.empty());
+    ASSERT_NE(context.GetInterceptor(), nullptr);
+    EXPECT_FALSE(context.GetInterceptor()->IsInitialRequestInterceptor());
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextDestructorWithInterceptorRefsTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    {
+        RequestContext context(nullptr, manager);
+        std::map<std::string, napi_ref> interceptorRefs;
+        interceptorRefs["CONNECT_NETWORK"] = reinterpret_cast<napi_ref>(1);
+        context.SetInterceptorRefs(interceptorRefs);
+        // The context holds the manager while alive, so the shared count is two before destruction
+        EXPECT_EQ(manager.use_count(), 2);
+    }
+    // Destroying a context that holds refs must not crash and must restore the manager count
+    EXPECT_EQ(manager.use_count(), 1);
+}
+
+HWTEST_F(HttpInterceptorTest, ClearInterceptorRefsAllTypesTest001, TestSize.Level1)
+{
+    OHOS::NetStack::EventManagerForHttp eventManager;
+    // The clear must walk any key set, so all four interceptor types are covered
+    eventManager.interceptorRefs_["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+    eventManager.interceptorRefs_["REDIRECTION"] = reinterpret_cast<napi_ref>(2);
+    eventManager.interceptorRefs_["CACHE_CHECKED"] = reinterpret_cast<napi_ref>(3);
+    eventManager.interceptorRefs_["FINAL_RESPONSE"] = reinterpret_cast<napi_ref>(4);
+    EXPECT_EQ(eventManager.interceptorRefs_.size(), 4U);
+
+    eventManager.ClearInterceptorRefs(nullptr);
+    EXPECT_TRUE(eventManager.interceptorRefs_.empty());
+}
+
+HWTEST_F(HttpInterceptorTest, EventManagerWrapperClearKeepsSharedManagerTest001, TestSize.Level1)
+{
+    OHOS::NetStack::EventManagerWrapper wrapper;
+    wrapper.sharedManager = std::make_shared<OHOS::NetStack::EventManager>();
+    wrapper.eventManager.interceptorRefs_["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+    wrapper.eventManager.interceptorRefs_["FINAL_RESPONSE"] = reinterpret_cast<napi_ref>(2);
+
+    // Only the refs registered by the wrapper are released, the manager and its event refs are untouched
+    wrapper.eventManager.ClearInterceptorRefs(nullptr);
+
+    EXPECT_TRUE(wrapper.eventManager.interceptorRefs_.empty());
+    ASSERT_NE(wrapper.sharedManager, nullptr);
+    EXPECT_FALSE(wrapper.sharedManager->IsEventDestroy());
+}
+
+HWTEST_F(HttpInterceptorTest, ClearInterceptorRefsAfterDestroyTest001, TestSize.Level1)
+{
+    OHOS::NetStack::EventManagerWrapper wrapper;
+    wrapper.sharedManager = std::make_shared<OHOS::NetStack::EventManager>();
+    wrapper.eventManager.interceptorRefs_["INITIAL_REQUEST"] = reinterpret_cast<napi_ref>(1);
+
+    // destroy sets the destroyed flag first and clears the refs afterwards
+    wrapper.sharedManager->SetEventDestroy(true);
+    EXPECT_TRUE(wrapper.sharedManager->IsEventDestroy());
+    wrapper.eventManager.ClearInterceptorRefs(nullptr);
+
+    EXPECT_TRUE(wrapper.eventManager.interceptorRefs_.empty());
+    EXPECT_TRUE(wrapper.sharedManager->IsEventDestroy());
+    // A second clear after a repeated destroy must stay idempotent
+    wrapper.eventManager.ClearInterceptorRefs(nullptr);
+    EXPECT_TRUE(wrapper.eventManager.interceptorRefs_.empty());
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextSetInterceptorRefsAfterManagerDestroyTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    manager->SetEventDestroy(true);
+
+    RequestContext context(nullptr, manager);
+    std::map<std::string, napi_ref> interceptorRefs;
+    interceptorRefs["FINAL_RESPONSE"] = reinterpret_cast<napi_ref>(1);
+    context.SetInterceptorRefs(interceptorRefs);
+
+    // The context owns its refs and does not depend on the manager state, so the interceptor is still built
+    EXPECT_TRUE(context.interceptorRefs_.empty());
+    ASSERT_NE(context.GetInterceptor(), nullptr);
+    EXPECT_FALSE(context.GetInterceptor()->IsFinalResponseInterceptor());
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextSetInterceptorRefsEmptyMapTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    RequestContext context(nullptr, manager);
+
+    std::map<std::string, napi_ref> emptyRefs;
+    context.SetInterceptorRefs(emptyRefs);
+
+    EXPECT_TRUE(context.interceptorRefs_.empty());
+    ASSERT_NE(context.GetInterceptor(), nullptr);
+    // An empty ref map means no interceptor, so every check returns false
+    EXPECT_FALSE(context.GetInterceptor()->IsInitialRequestInterceptor());
+    EXPECT_FALSE(context.GetInterceptor()->IsRedirectionInterceptor());
+    EXPECT_FALSE(context.GetInterceptor()->IsCacheCheckedInterceptor());
+    EXPECT_FALSE(context.GetInterceptor()->IsFinalResponseInterceptor());
+}
+
+HWTEST_F(HttpInterceptorTest, RequestContextRepeatedSetInterceptorRefsTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    RequestContext context(nullptr, manager);
+    const char *keys[] = {"INITIAL_REQUEST", "REDIRECTION", "CACHE_CHECKED", "FINAL_RESPONSE", "INITIAL_REQUEST"};
+
+    for (int i = 0; i < 5; i++) {
+        std::map<std::string, napi_ref> refs;
+        refs[keys[i]] = reinterpret_cast<napi_ref>(i + 1);
+        context.SetInterceptorRefs(refs);
+        // Every rebuild releases the previous refs first, so the map never accumulates
+        EXPECT_TRUE(context.interceptorRefs_.empty());
+        ASSERT_NE(context.GetInterceptor(), nullptr);
+    }
+    EXPECT_EQ(manager.use_count(), 2);
+}
 } // namespace

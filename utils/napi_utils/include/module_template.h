@@ -180,6 +180,8 @@ napi_value InterfaceWithOutAsyncWorkWithManagerWrapper(napi_env env, napi_callba
     }
     if (wrapper) {
 #if ENABLE_HTTP_INTERCEPT
+        // With ENABLE_HTTP_INTERCEPT on, every Context type used with this template must
+        // implement SetInterceptorRefs, because this template calls it unconditionally.
         context->SetInterceptorRefs(wrapper->eventManager.interceptorRefs_);
 #endif
         context->SetEnableAutoCookie(wrapper->eventManager.enableAutoCookie_);

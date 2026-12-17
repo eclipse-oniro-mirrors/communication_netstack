@@ -90,7 +90,7 @@ bool HttpInterceptor::IsConnectNetworkInterceptor() const
     return static_cast<bool>(connectNetworkInterceptorCallback_);
 }
 
-void HttpInterceptor::SetInterceptorRefs(std::map<std::string, napi_ref> interceptorRefs)
+void HttpInterceptor::SetInterceptorRefs(const std::map<std::string, napi_ref> &interceptorRefs)
 {
     for (const auto &[key, ref] : interceptorRefs) {
         if (ref == nullptr) {
