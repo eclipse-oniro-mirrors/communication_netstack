@@ -233,16 +233,18 @@ public:
     // API documented as safe from another thread). The service thread issues
     // lws_callback_on_writable itself in FlushPendingWritable. Both the flag
     // and the cancel happen under the lock so DestroyContext can never race a
-    // cancel on a dying context.
-    void RequestWritable()
+    // cancel on a dying context. Returns false when there is no writable path
+    // yet (connection attempt still in flight).
+    bool RequestWritable()
     {
         std::lock_guard<std::mutex> lock(mutexForLws_);
         if (context_ == nullptr || wsi_ == nullptr) {
             NETSTACK_LOGE("wsi is nullptr, can not trigger");
-            return;
+            return false;
         }
         writablePending_ = true;
         lws_cancel_service(context_);
+        return true;
     }
 
     // Wakes the service loop from app threads (e.g. after SetThreadStop):
@@ -637,7 +639,12 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
         return false;
     }
     webSocketContext->Close(static_cast<lws_close_status>(context->code), context->reason);
-    webSocketContext->RequestWritable();
+    if (!webSocketContext->RequestWritable()) {
+        // Connection attempt still in flight (no wsi yet): no writable
+        // callback will run, so stop and wake the loop to abort the attempt.
+        webSocketContext->SetThreadStop(true);
+        webSocketContext->RequestCancel();
+    }
     NETSTACK_LOGI("ExecClose OK");
     return true;
 }
