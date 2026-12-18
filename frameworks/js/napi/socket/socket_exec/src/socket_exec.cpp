@@ -2533,6 +2533,15 @@ static void ClientHandler(int32_t sock, int32_t clientId, TcpMessageCallback cal
     ClientPollRecv(clientId, connectFD, recvBufferSize, manager, callback);
 }
 
+static void CloseListenSocketOnError(int sock, const TcpMessageCallback &callback)
+{
+    auto config = GetSharedConfig(callback.GetEventManager());
+    if (config != nullptr) {
+        config->RemoveServerSocket(sock);
+    }
+    close(sock);
+}
+
 static void AcceptRecvData(int sock, sockaddr *addr, socklen_t addrLen, TcpMessageCallback callback)
 {
     while (true) {
@@ -2543,11 +2552,7 @@ static void AcceptRecvData(int sock, sockaddr *addr, socklen_t addrLen, TcpMessa
             if (errno != EINTR) {
                 NETSTACK_LOGE("accept fail, close sock: %{public}d, connectFD: %{public}d, errno: %{public}d", sock,
                               connectFD, errno);
-                auto config = GetSharedConfig(callback.GetEventManager());
-                if (config != nullptr) {
-                    config->RemoveServerSocket(sock);
-                }
-                close(sock);
+                CloseListenSocketOnError(sock, callback);
                 break;
             }
             NETSTACK_LOGI("accept fail, sock: %{public}d, connectFD: %{public}d, errno: %{public}d", sock, connectFD,

@@ -749,6 +749,22 @@ static void AcceptHandler(int fd, LocalSocketServerManager *mgr, const LocalSock
     close(setupFd);
 }
 
+static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, struct sockaddr_un &clientAddress,
+                            socklen_t &clientAddrLength, LocalSocketServerManager *mgr,
+                            const LocalSocketMessageCallback &callback)
+{
+    int listenFd = eventManager->GetSocketFd();
+    int listenDupFd = listenFd >= 0 ? dup(listenFd) : -1;
+    if (listenDupFd < 0) {
+        NETSTACK_LOGE("dup listen fd failed, fd: %{public}d, errno: %{public}d", listenFd, errno);
+        return;
+    }
+    int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
+    close(listenDupFd);
+    std::thread th(AcceptHandler, connectFd, mgr, callback);
+    th.detach();
+}
+
 static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventManager, LocalSocketServerManager *mgr,
                                     const LocalSocketMessageCallback &callback)
 {
@@ -787,16 +803,7 @@ static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventMa
                 break;
             }
             if ((mgr->events_[i].data.fd == eventManager->GetSocketFd()) && (mgr->events_[i].events & EPOLLIN)) {
-                int listenFd = eventManager->GetSocketFd();
-                int listenDupFd = listenFd >= 0 ? dup(listenFd) : -1;
-                if (listenDupFd < 0) {
-                    continue;
-                }
-                int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress),
-                    &clientAddrLength);
-                close(listenDupFd);
-                std::thread th(AcceptHandler, connectFd, mgr, callback);
-                th.detach();
+                AcceptNewClient(eventManager, clientAddress, clientAddrLength, mgr, callback);
             } else if ((mgr->events_[i].data.fd != eventManager->GetSocketFd()) && (mgr->events_[i].events & EPOLLIN)) {
                 RecvHandler(mgr->events_[i].data.fd, callback, mgr);
             }

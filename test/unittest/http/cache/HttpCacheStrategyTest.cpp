@@ -838,4 +838,153 @@ HWTEST_F(HttpCacheStrategyTest, couldUseCachePostMethodWithRangeHeader, testing:
     HttpCacheStrategy cacheStrategy(requestOptions);
     EXPECT_FALSE(cacheStrategy.CouldUseCache());
 }
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithHugeClampedValues, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control",
+                             "max-age=9223372036854775807, min-fresh=9223372036854775807, "
+                             "max-stale=9223372036854775807");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775807";
+    responseHeader["age"] = "9223372036854775807";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, STALE);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithExtremeAgeAndMinFresh, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control", "min-fresh=1");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775807";
+    responseHeader["age"] = "9223372036854775807";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, STALE);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithHugeMaxAgeFreshContent, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control", "max-age=9223372036854775807");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775807";
+    responseHeader["age"] = "1";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, FRESH);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithClampBoundaryValues, testing::ext::TestSize.Level1)
+{
+    const std::string maxAgeValues[] = {"4611686018427387", "4611686018427388"};
+    for (const auto &maxAgeValue : maxAgeValues) {
+        HttpRequestOptions requestOptions;
+        requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+        HttpResponse response;
+        response.SetResponseCode(200);
+        response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+        auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+        responseHeader["Cache-Control"] = "public, max-age=" + maxAgeValue;
+        responseHeader["age"] = "1";
+        responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+        HttpCacheStrategy cacheStrategy(requestOptions);
+        CacheStatus status = cacheStrategy.RunStrategy(response);
+        NETSTACK_LOGI("status = %{public}d", status);
+
+        EXPECT_EQ(status, FRESH);
+    }
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithNegativeMaxAge, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=-9223372036854775808";
+    responseHeader["age"] = "1";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, STALE);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithNegativeSMaxAge, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, s-maxage=-100, max-age=9223372036854775807";
+    responseHeader["age"] = "1";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, FRESH);
+}
+
+HWTEST_F(HttpCacheStrategyTest, getFreshnessWithNegativeRequestDirectives, testing::ext::TestSize.Level1)
+{
+    HttpRequestOptions requestOptions;
+    requestOptions.SetHeader("cache-control", "min-fresh=-5, max-stale=-5");
+    requestOptions.SetRequestTime("Fri, 20 May 2022 09:36:30 GMT");
+
+    HttpResponse response;
+    response.SetResponseCode(200);
+    response.SetResponseTime("Fri, 20 May 2022 09:36:59 GMT");
+    auto &responseHeader = const_cast<std::map<std::string, std::string> &>(response.GetHeader());
+    responseHeader["Cache-Control"] = "public, max-age=9223372036854775807";
+    responseHeader["age"] = "1";
+    responseHeader["date"] = "Fri, 20 May 2022 09:37:29 GMT";
+
+    HttpCacheStrategy cacheStrategy(requestOptions);
+    CacheStatus status = cacheStrategy.RunStrategy(response);
+    NETSTACK_LOGI("status = %{public}d", status);
+
+    EXPECT_EQ(status, FRESH);
+}
 } // namespace
