@@ -50,6 +50,11 @@ struct SignatureContext {
     int saltLength = RSA_PSS_SALTLEN_DIGEST;
 };
 
+bool HasKeySelection(int selection, int mask)
+{
+    return (static_cast<unsigned int>(selection) & static_cast<unsigned int>(mask)) != 0U;
+}
+
 void *KeyNew(void *ctx)
 {
     auto key = new (std::nothrow) ExternalKey;
@@ -62,7 +67,7 @@ void KeyFree(void *key) { delete static_cast<ExternalKey *>(key); }
 void *KeyDup(const void *key, int selection)
 {
     auto copy = new (std::nothrow) ExternalKey(*static_cast<const ExternalKey *>(key));
-    if (copy && !(selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY)) {
+    if (copy && !HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PRIVATE_KEY)) {
         copy->signing = false;
     }
     return copy;
@@ -70,7 +75,7 @@ void *KeyDup(const void *key, int selection)
 int KeyHas(const void *ptr, int selection)
 {
     const auto key = static_cast<const ExternalKey *>(ptr);
-    return key && key->publicKey && (!(selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) || key->signing);
+    return key && key->publicKey && (!HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PRIVATE_KEY) || key->signing);
 }
 int KeyMatch(const void *a, const void *b, int selection)
 {
@@ -103,7 +108,7 @@ const OSSL_PARAM *KeyTypes(int)
 int ImportKey(void *ptr, int selection, const OSSL_PARAM params[], const char *algorithm)
 {
     auto key = static_cast<ExternalKey *>(ptr);
-    if (!key || !(selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY)) {
+    if (!key || !HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PUBLIC_KEY)) {
         return 0;
     }
     std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
@@ -116,16 +121,16 @@ int ImportKey(void *ptr, int selection, const OSSL_PARAM params[], const char *a
     key->publicKey.reset(pub, EVP_PKEY_free);
     const auto &credential = key->provider->credential;
     // Only this connection's matching public key may be bound to its signing capability.
-    key->signing = (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) && credential &&
+    key->signing = HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PRIVATE_KEY) && credential &&
         EVP_PKEY_eq(pub, credential->publicKey.get()) == 1;
-    return !(selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) || key->signing;
+    return !HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PRIVATE_KEY) || key->signing;
 }
 int RsaImport(void *key, int selection, const OSSL_PARAM params[]) { return ImportKey(key, selection, params, "RSA"); }
 int EcImport(void *key, int selection, const OSSL_PARAM params[]) { return ImportKey(key, selection, params, "EC"); }
 int KeyExport(void *ptr, int selection, OSSL_CALLBACK *callback, void *arg)
 {
     auto key = static_cast<ExternalKey *>(ptr);
-    if (!key || !key->publicKey || (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY)) {
+    if (!key || !key->publicKey || HasKeySelection(selection, OSSL_KEYMGMT_SELECT_PRIVATE_KEY)) {
         return 0;
     }
     OSSL_PARAM *params = nullptr;
@@ -349,7 +354,11 @@ int DigestSign(void *ptr, unsigned char *signature, size_t *signatureSize, size_
     if (!signatureSize || !ctx->key.signing || ctx->provider->state->IsCancelled()) {
         return Fail(ctx);
     }
-    const size_t maxSize = EVP_PKEY_get_size(ctx->key.publicKey.get());
+    const int keySize = EVP_PKEY_get_size(ctx->key.publicKey.get());
+    if (keySize <= 0) {
+        return Fail(ctx);
+    }
+    const size_t maxSize = static_cast<size_t>(keySize);
     if (!signature) {
         *signatureSize = maxSize;
         return 1; // A length query must never create a Cm session.

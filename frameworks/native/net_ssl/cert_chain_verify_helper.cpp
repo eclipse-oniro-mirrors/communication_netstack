@@ -32,6 +32,7 @@ namespace CertChain {
 namespace {
 
 constexpr size_t MAX_CANDIDATE_ROUNDS = 32;
+using CertStackIndex = decltype(sk_X509_num(static_cast<const STACK_OF(X509) *>(nullptr)));
 
 STACK_OF(X509) *CloneVerifiedChain(X509_STORE_CTX *ctx)
 {
@@ -39,13 +40,13 @@ STACK_OF(X509) *CloneVerifiedChain(X509_STORE_CTX *ctx)
 }
 
 STACK_OF(X509) *BuildCandidateStack(
-    STACK_OF(X509) *untrusted, const std::vector<int> &path)
+    STACK_OF(X509) *untrusted, const std::vector<CertStackIndex> &path)
 {
     STACK_OF(X509) *candidate = sk_X509_new_null();
     if (candidate == nullptr) {
         return nullptr;
     }
-    for (int index : path) {
+    for (CertStackIndex index : path) {
         X509 *cert = sk_X509_value(untrusted, index);
         if (cert == nullptr || X509_up_ref(cert) != 1) {
             sk_X509_pop_free(candidate, X509_free);
@@ -62,14 +63,14 @@ STACK_OF(X509) *BuildCandidateStack(
 
 // Build isolated issuer paths so a self-signed duplicate cannot mask a cross-signed path.
 void EnumerateIssuerPaths(X509 *child, STACK_OF(X509) *untrusted,
-    std::vector<bool> &used, std::vector<int> &path,
-    std::vector<std::vector<int>> &paths)
+    std::vector<bool> &used, std::vector<CertStackIndex> &path,
+    std::vector<std::vector<CertStackIndex>> &paths)
 {
     if (paths.size() >= MAX_CANDIDATE_ROUNDS) {
         return;
     }
-    int count = sk_X509_num(untrusted);
-    for (int i = 0; i < count; ++i) {
+    auto count = sk_X509_num(untrusted);
+    for (decltype(count) i = 0; i < count; ++i) {
         if (used[static_cast<size_t>(i)]) {
             continue;
         }
@@ -177,33 +178,32 @@ int RunVerificationRound(const VerificationRoundInput &input,
     return result < 0 ? -1 : 0;
 }
 
-int RetryIssuerPaths(X509 *leaf, STACK_OF(X509) *untrusted, X509_STORE *store,
-    X509_STORE_CTX *originalContext, STACK_OF(X509) **verifiedChain, int *verifyError)
+int RetryIssuerPaths(const VerifyChainInput &input, const VerifyChainOutput &output)
 {
-    int count = sk_X509_num(untrusted);
-    std::vector<std::vector<int>> paths;
-    std::vector<int> path;
+    auto count = sk_X509_num(input.untrusted);
+    std::vector<std::vector<CertStackIndex>> paths;
+    std::vector<CertStackIndex> path;
     std::vector<bool> used(static_cast<size_t>(count), false);
-    EnumerateIssuerPaths(leaf, untrusted, used, path, paths);
+    EnumerateIssuerPaths(input.leaf, input.untrusted, used, path, paths);
 
     int round = 1;
     for (const auto &candidatePath : paths) {
-        STACK_OF(X509) *candidate = BuildCandidateStack(untrusted, candidatePath);
+        STACK_OF(X509) *candidate = BuildCandidateStack(input.untrusted, candidatePath);
         if (candidate == nullptr) {
-            *verifyError = X509_V_ERR_OUT_OF_MEM;
+            *output.verifyError = X509_V_ERR_OUT_OF_MEM;
             return -1;
         }
         int candidateError = X509_V_ERR_UNSPECIFIED;
         VerificationRoundInput retryRound = {
-            round++, leaf, candidate, store, originalContext, false};
-        int result = RunVerificationRound(retryRound, verifiedChain, &candidateError);
+            round++, input.leaf, candidate, input.store, input.originalContext, false};
+        int result = RunVerificationRound(retryRound, output.verifiedChain, &candidateError);
         sk_X509_pop_free(candidate, X509_free);
         if (result == 1) {
-            *verifyError = X509_V_OK;
+            *output.verifyError = X509_V_OK;
             return 1;
         }
         if (result < 0) {
-            *verifyError = candidateError;
+            *output.verifyError = candidateError;
             return -1;
         }
     }
@@ -212,41 +212,37 @@ int RetryIssuerPaths(X509 *leaf, STACK_OF(X509) *untrusted, X509_STORE *store,
 
 } // namespace
 
-int VerifyMultiCandidateChains(X509 *leaf, STACK_OF(X509) *untrusted,
-    X509_STORE *store, STACK_OF(X509) **verifiedChain, int *verifyError,
-    X509_STORE_CTX *originalContext)
+int VerifyMultiCandidateChains(const VerifyChainInput &input, const VerifyChainOutput &output)
 {
-    if (leaf == nullptr || store == nullptr || verifiedChain == nullptr ||
-        verifyError == nullptr) {
+    if (input.leaf == nullptr || input.store == nullptr ||
+        output.verifiedChain == nullptr || output.verifyError == nullptr) {
         return -1;
     }
-    *verifiedChain = nullptr;
-    *verifyError = X509_V_ERR_UNSPECIFIED;
+    *output.verifiedChain = nullptr;
+    *output.verifyError = X509_V_ERR_UNSPECIFIED;
 
     // Verify the original chain first; TLS handshakes retain their original context.
     int originalError = X509_V_ERR_UNSPECIFIED;
-    VerificationRoundInput originalRound = {
-        0, leaf, untrusted, store, originalContext, originalContext != nullptr};
-    int result = RunVerificationRound(originalRound, verifiedChain, &originalError);
+    VerificationRoundInput originalRound = {0, input.leaf, input.untrusted, input.store,
+        input.originalContext, input.originalContext != nullptr};
+    int result = RunVerificationRound(originalRound, output.verifiedChain, &originalError);
     if (result != 0) {
-        *verifyError = result == 1 ? X509_V_OK : X509_V_ERR_OUT_OF_MEM;
+        *output.verifyError = result == 1 ? X509_V_OK : X509_V_ERR_OUT_OF_MEM;
         return result;
     }
 
-    int count = untrusted == nullptr ? 0 : sk_X509_num(untrusted);
-    if (count <= 0) {
-        *verifyError = originalError;
+    if (input.untrusted == nullptr || sk_X509_num(input.untrusted) == 0) {
+        *output.verifyError = originalError;
         return 0;
     }
 
-    result = RetryIssuerPaths(leaf, untrusted, store, originalContext,
-        verifiedChain, verifyError);
+    result = RetryIssuerPaths(input, output);
     if (result != 0) {
         return result;
     }
 
     // Preserve the original error when every candidate fails.
-    *verifyError = originalError;
+    *output.verifyError = originalError;
     return 0;
 }
 
@@ -266,8 +262,13 @@ int CustomCertVerifyCallback(X509_STORE_CTX *x509StoreCtx, void *arg)
 
     STACK_OF(X509) *verifiedChain = nullptr;
     int verifyError = X509_V_ERR_UNSPECIFIED;
-    int result = VerifyMultiCandidateChains(leaf, untrusted, store,
-        &verifiedChain, &verifyError, x509StoreCtx);
+    VerifyChainInput input = {leaf, untrusted, store, x509StoreCtx};
+    VerifyChainOutput output = {&verifiedChain, &verifyError};
+#ifdef NETSTACK_CERT_CHAIN_BORINGSSL
+    int result = OHOS::NetStack::CertChainBsl::VerifyMultiCandidateChains(input, output);
+#else
+    int result = OHOS::NetStack::CertChain::VerifyMultiCandidateChains(input, output);
+#endif
     if (result == 1 && verifiedChain != nullptr) {
         auto policy = static_cast<const CertVerifyPolicy *>(arg);
         if (policy != nullptr && policy->check != nullptr &&

@@ -615,8 +615,11 @@ uint32_t VerifyAndBuildCertChain(
         }
 
         // Try alternate issuer paths if the original chain fails.
-        int rc = OHOS::NetStack::CertChain::VerifyMultiCandidateChains(
-            leafCert, untrustedChain, store, &verifiedChain, &verifyError);
+        const OHOS::NetStack::CertChain::VerifyChainInput verifyInput = {
+            leafCert, untrustedChain, store, nullptr};
+        const OHOS::NetStack::CertChain::VerifyChainOutput verifyOutput = {
+            &verifiedChain, &verifyError};
+        int rc = OHOS::NetStack::CertChain::VerifyMultiCandidateChains(verifyInput, verifyOutput);
         if (rc != 1) {
             verifyResult = rc < 0 ? SSL_X509_V_ERR_OUT_OF_MEMORY :
                 static_cast<uint32_t>(verifyError + SSL_ERROR_CODE_BASE);

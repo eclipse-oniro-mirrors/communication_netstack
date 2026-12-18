@@ -31,21 +31,31 @@ struct CertVerifyPolicy {
     void *context;
 };
 
+// Inputs of VerifyMultiCandidateChains. originalContext may be nullptr.
+struct VerifyChainInput {
+    X509 *leaf;
+    STACK_OF(X509) *untrusted;
+    X509_STORE *store;
+    X509_STORE_CTX *originalContext;
+};
+
+// Outputs of VerifyMultiCandidateChains. Both members must not be nullptr.
+struct VerifyChainOutput {
+    STACK_OF(X509) **verifiedChain;
+    int *verifyError;
+};
+
 /**
  * @brief Verify the original chain, then retry isolated issuer paths on failure.
- * @param originalContext Optional TLS handshake context used for the first round.
- * @param verifiedChain On success, caller owns the leaf-to-root chain and frees it
- *                      with sk_X509_pop_free(chain, X509_free).
- * @param verifyError Original verification error if all paths fail.
+ * @param input leaf, untrusted chain, trust store and an optional TLS handshake context.
+ * @param output On success, caller owns the leaf-to-root chain in verifiedChain and frees it
+ *               with sk_X509_pop_free(chain, X509_free). verifyError keeps the original
+ *               verification error if all paths fail.
  * @return 1 on success, 0 on verification failure, -1 on invalid input or internal error.
  */
 int VerifyMultiCandidateChains(
-    X509 *leaf,
-    STACK_OF(X509) *untrusted,
-    X509_STORE *store,
-    STACK_OF(X509) **verifiedChain,
-    int *verifyError,
-    X509_STORE_CTX *originalContext = nullptr);
+    const VerifyChainInput &input,
+    const VerifyChainOutput &output);
 
 /**
  * @brief Adapter for SSL_CTX_set_cert_verify_callback; arg may be a CertVerifyPolicy.
@@ -58,14 +68,12 @@ int CustomCertVerifyCallback(X509_STORE_CTX *x509StoreCtx, void *arg);
 namespace CertChainBsl {
 
 using CertVerifyPolicy = CertChain::CertVerifyPolicy;
+using VerifyChainInput = CertChain::VerifyChainInput;
+using VerifyChainOutput = CertChain::VerifyChainOutput;
 
 [[gnu::visibility("hidden")]] int VerifyMultiCandidateChains(
-    X509 *leaf,
-    STACK_OF(X509) *untrusted,
-    X509_STORE *store,
-    STACK_OF(X509) **verifiedChain,
-    int *verifyError,
-    X509_STORE_CTX *originalContext = nullptr);
+    const VerifyChainInput &input,
+    const VerifyChainOutput &output);
 
 [[gnu::visibility("hidden")]] int CustomCertVerifyCallback(X509_STORE_CTX *x509StoreCtx, void *arg);
 

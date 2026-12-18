@@ -2304,11 +2304,12 @@ static bool FillVerifiedCertChain(STACK_OF(X509) *chain, HcfX509CertValidatorPar
     if (chain == nullptr) {
         return false;
     }
-    int count = sk_X509_num(chain);
-    if (count <= 0) {
+    using ChainSize = decltype(sk_X509_num(chain));
+    const ChainSize count = sk_X509_num(chain);
+    if (count == 0) {
         return false;
     }
-    for (int i = 1; i < count - 1; i++) {
+    for (ChainSize i = 1; i < count - 1; i++) {
         HcfX509Certificate *hcfCert = ConvertToHcfCertificate(sk_X509_value(chain, i));
         if (hcfCert == nullptr) {
             return false;
@@ -2483,8 +2484,7 @@ static int ApplyRevocationResult(int preverifyOk, X509_STORE_CTX *ctx)
 #ifdef NETSTACK_CERT_CHAIN_BORINGSSL
 static bool CheckVerifiedChainRevocation(STACK_OF(X509) *chain)
 {
-    int count = chain == nullptr ? 0 : sk_X509_num(chain);
-    if (count <= 0) {
+    if (chain == nullptr || sk_X509_num(chain) == 0) {
         return false;
     }
     return CheckCertRevocation(chain, sk_X509_value(chain, 0)) == REVOCATION_OK;
@@ -2764,8 +2764,11 @@ bool HttpExec::VerifyPinnedPubkeyForChain(STACK_OF(X509) *chain, const std::stri
     if (pinnedPubkey.empty()) {
         return true;
     }
-    int count = chain == nullptr ? 0 : sk_X509_num(chain);
-    if (count <= 0) {
+    if (chain == nullptr) {
+        return false;
+    }
+    auto count = sk_X509_num(chain);
+    if (count == 0) {
         return false;
     }
     X509 *root = sk_X509_value(chain, count - 1);
