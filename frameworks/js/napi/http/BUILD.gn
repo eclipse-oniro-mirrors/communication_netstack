@@ -214,6 +214,8 @@ ohos_shared_library("http") {
       ]
     }
     if (product_name != "ohos-sdk") {
+      sources +=
+          [ "$NETSTACK_DIR/utils/common_utils/src/http_cert_revocation.cpp" ]
       external_deps += [
         "certificate_framework:certificate_framework_core",
         "init:libbegetutil",

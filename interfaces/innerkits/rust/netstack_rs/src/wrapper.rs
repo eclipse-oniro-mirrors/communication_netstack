@@ -594,6 +594,7 @@ pub(crate) mod ffi {
         fn SetFollowRedirectPostToGet(request: Pin<&mut HttpClientRequest>, follow_redirect_post_to_get: bool);
         fn SetSniHostName(request: Pin<&mut HttpClientRequest>, host_name: &CxxString);
         fn SetSslServerHostnameVerification(self: Pin<&mut HttpClientRequest>, verify: bool);
+        fn SetEnableCertRevocationCheck(self: Pin<&mut HttpClientRequest>, enable: bool);
         fn SetReuseConnections(self: Pin<&mut HttpClientRequest>, reuse_connections: bool);
         fn SetInactivityMs(request: Pin<&mut HttpClientRequest>, inactivity_ms: i32);
         fn SetBodyOrQueryConfigured(self: Pin<&mut HttpClientRequest>, body_or_query_configured: bool);

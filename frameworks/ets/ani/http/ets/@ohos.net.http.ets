@@ -107,6 +107,13 @@ export default namespace http {
 
     remoteValidation?: RemoteValidation;
 
+    /**
+     * Whether to check certificate revocation status during a new TLS handshake.
+     * Defaults to false. Revoked or undetermined certificates fail the handshake.
+     * Enabling it forces a fresh connection and disables TLS session reuse.
+     */
+    enableCertRevocationCheck?: boolean;
+
     tlsOptions?: TlsOptions;
 
     serverAuthentication?: ServerAuthentication;

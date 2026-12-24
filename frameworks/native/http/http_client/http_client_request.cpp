@@ -536,6 +536,16 @@ const std::string &HttpClientRequest::GetSniHostName() const
     return sniHostName_;
 }
 
+void HttpClientRequest::SetEnableCertRevocationCheck(bool enable)
+{
+    enableCertRevocationCheck_ = enable;
+}
+
+bool HttpClientRequest::GetEnableCertRevocationCheck() const
+{
+    return enableCertRevocationCheck_;
+}
+
 void HttpClientRequest::SetSslServerHostnameVerification(bool sslServerHostnameVerification)
 {
     sslServerHostnameVerification_ = sslServerHostnameVerification;
