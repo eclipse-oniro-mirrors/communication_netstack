@@ -45,10 +45,8 @@ namespace {
 #endif // UNITTEST
 constexpr size_t MAX_ERR_LENGTH = 1024;
 
-constexpr int SSL_RET_CODE = 0;
 
 constexpr int POLL_WAIT_TIME = 2000;
-constexpr int SSL_ERROR_RETURN = -1;
 constexpr int REMOTE_CERT_LEN = 8192;
 constexpr int LISETEN_COUNT = 516;
 constexpr const char *SIGN_NID_RSA = "RSA+";
@@ -71,12 +69,9 @@ int ConvertErrno()
 #endif
 }
 
-int ConvertSSLError(ssl_st *ssl)
+int MakeSslErrorCode(int sslError)
 {
-    if (!ssl) {
-        return TlsSocket::TLS_ERR_SSL_NULL;
-    }
-    return TlsSocket::TlsSocketError::TLS_ERR_SSL_BASE + SSL_get_error(ssl, SSL_RET_CODE);
+    return TlsSocket::TlsSocketError::TLS_ERR_SSL_BASE + sslError;
 }
 
 std::string MakeErrnoString()
@@ -182,7 +177,10 @@ void TLSSocketServer::Close(const int socketFd, const TlsSocket::CloseCallback &
         callback(TlsSocket::TLS_ERR_SYS_EINVAL);
         return;
     }
+    int32_t clientId = connect->GetClientID();
     auto res = connect->Close();
+    RemoveConnectByClientID(clientId);
+    connect->CallOnCloseCallback(socketFd);
     if (!res) {
         int resErr = connect->GetSSLError();
         NETSTACK_LOGE("close error is %{public}d %{public}d", resErr, errno);
@@ -190,7 +188,6 @@ void TLSSocketServer::Close(const int socketFd, const TlsSocket::CloseCallback &
         callback(resErr);
         return;
     }
-    RemoveConnect(socketFd);
     callback(TlsSocket::TLSSOCKET_SUCCESS);
 }
 
@@ -533,12 +530,16 @@ void TLSSocketServer::GetProtocol(const TlsSocket::GetProtocolCallback &callback
 
 void TLSSocketServer::Connection::OnMessage(const OnMessageCallback &onMessageCallback)
 {
-    onMessageCallback_ = onMessageCallback;
-    CachedMessageCallback();
+    {
+        std::lock_guard<std::mutex> lock(messageMutex_);
+        onMessageCallback_ = onMessageCallback;
+    }
+    DrainMessageCache();
 }
 
 void TLSSocketServer::Connection::OnClose(const OnCloseCallback &onCloseCallback)
 {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
     onCloseCallback_ = onCloseCallback;
 }
 
@@ -556,9 +557,8 @@ void TLSSocketServer::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 
 void TLSSocketServer::Connection::OffMessage()
 {
-    if (onMessageCallback_) {
-        onMessageCallback_ = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(messageMutex_);
+    onMessageCallback_ = nullptr;
 }
 
 void TLSSocketServer::OffConnect()
@@ -571,18 +571,19 @@ void TLSSocketServer::OffConnect()
 
 void TLSSocketServer::Connection::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
     onErrorCallback_ = onErrorCallback;
 }
 
 void TLSSocketServer::Connection::OffClose()
 {
-    if (onCloseCallback_) {
-        onCloseCallback_ = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    onCloseCallback_ = nullptr;
 }
 
 void TLSSocketServer::Connection::OffError()
 {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
     onErrorCallback_ = nullptr;
 }
 
@@ -590,6 +591,7 @@ void TLSSocketServer::Connection::CallOnErrorCallback(int32_t err, const std::st
 {
     TlsSocket::OnErrorCallback CallBackfunc = nullptr;
     {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
         if (onErrorCallback_) {
             CallBackfunc = onErrorCallback_;
         }
@@ -753,9 +755,10 @@ void TLSSocketServer::Connection::SetTlsConfiguration(const TlsSocket::TLSConnec
 
 bool TLSSocketServer::Connection::Send(const std::string &data)
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
-    if (!ssl_) {
-        NETSTACK_LOGE("ssl is null");
+    std::unique_lock<std::shared_mutex> lock(sslMutex_);
+    if (!ssl_ || closing_) {
+        NETSTACK_LOGE("ssl is null or closing");
+        lastSslError_ = SSL_ERROR_ZERO_RETURN;
         return false;
     }
     if (data.empty()) {
@@ -763,28 +766,45 @@ bool TLSSocketServer::Connection::Send(const std::string &data)
         return true;
     }
     int len = SSL_write(ssl_, data.c_str(), data.length());
-    if (len < 0) {
-        int resErr = ConvertSSLError(ssl_);
-        NETSTACK_LOGE("data send failed! error is %{public}d %{public}d", resErr, errno);
+    if (len <= 0) {
+        lastSslError_ = SSL_get_error(ssl_, len);
+        NETSTACK_LOGE("data send failed! error is %{public}d %{public}d",
+                      MakeSslErrorCode(lastSslError_), errno);
         return false;
     }
+    lastSslError_ = SSL_ERROR_NONE;
     NETSTACK_LOGD("data Sent successfully,sent in total %{public}d bytes!", len);
     return true;
 }
 
 int TLSSocketServer::Connection::Recv(char *buffer, int maxBufferSize)
 {
+    // SSL_read is only issued by the poll thread; Send/Close take the write lock so reads and writes
+    // on the same SSL object are serialized.
     std::shared_lock<std::shared_mutex> lock(sslMutex_);
-    if (!ssl_) {
-        NETSTACK_LOGE("ssl is null");
-        return SSL_ERROR_RETURN;
+    if (!ssl_ || closing_) {
+        NETSTACK_LOGE("ssl is null or closing");
+        lastSslError_ = SSL_ERROR_ZERO_RETURN;
+        return 0;
     }
-    return SSL_read(ssl_, buffer, maxBufferSize);
+    int ret = SSL_read(ssl_, buffer, maxBufferSize);
+    lastSslError_ = (ret <= 0) ? SSL_get_error(ssl_, ret) : SSL_ERROR_NONE;
+    return ret;
+}
+
+bool TLSSocketServer::Connection::HasPendingSslData()
+{
+    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    return !closing_ && ssl_ != nullptr && SSL_pending(ssl_) > 0;
 }
 
 bool TLSSocketServer::Connection::Close()
 {
     std::unique_lock<std::shared_mutex> lock(sslMutex_);
+    if (closing_) {
+        return true;
+    }
+    closing_ = true;
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         if (socketFd_ != -1) {
@@ -796,15 +816,16 @@ bool TLSSocketServer::Connection::Close()
     }
     int result = SSL_shutdown(ssl_);
     if (result < 0) {
-        int resErr = ConvertSSLError(ssl_);
-        NETSTACK_LOGE("Error in shutdown, error is %{public}d %{public}d", resErr, errno);
+        lastSslError_ = SSL_get_error(ssl_, result);
+        NETSTACK_LOGE("Error in shutdown, error is %{public}d %{public}d",
+                      MakeSslErrorCode(lastSslError_), errno);
     }
     SSL_free(ssl_);
     ssl_ = nullptr;
     if (socketFd_ != -1) {
         shutdown(socketFd_, SHUT_RDWR);
         close(socketFd_);
-        NETSTACK_LOGI("close connection socketFd %{public}d", socketFd_);
+        NETSTACK_LOGI("close connection socketFd %{public}d", socketFd_.load());
         socketFd_ = -1;
     }
     if (!tlsContextServerPointer_) {
@@ -817,7 +838,7 @@ bool TLSSocketServer::Connection::Close()
 
 bool TLSSocketServer::Connection::SetAlpnProtocols(const std::vector<std::string> &alpnProtocols)
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    std::unique_lock<std::shared_mutex> lock(sslMutex_);
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         return false;
@@ -839,7 +860,7 @@ bool TLSSocketServer::Connection::SetAlpnProtocols(const std::vector<std::string
 
     NETSTACK_LOGD("alpnProtocols after splicing %{public}s", result.get());
     if (SSL_set_alpn_protos(ssl_, result.get(), pos)) {
-        int resErr = ConvertSSLError(ssl_);
+        int resErr = MakeSslErrorCode(SSL_ERROR_SSL);
         NETSTACK_LOGE("Failed to set negotiable protocol list, error is %{public}d %{public}d", resErr, errno);
         return false;
     }
@@ -911,6 +932,11 @@ std::string TLSSocketServer::Connection::GetProtocol() const
 bool TLSSocketServer::Connection::SetSharedSigals()
 {
     std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    return SetSharedSigalsLocked();
+}
+
+bool TLSSocketServer::Connection::SetSharedSigalsLocked()
+{
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         return false;
@@ -959,6 +985,15 @@ ssl_st *TLSSocketServer::Connection::GetSSL() const
 {
     std::shared_lock<std::shared_mutex> lock(sslMutex_);
     return ssl_;
+}
+
+int TLSSocketServer::Connection::GetLastSslError()
+{
+    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    if (closing_) {
+        return SSL_ERROR_ZERO_RETURN;
+    }
+    return lastSslError_;
 }
 
 Socket::NetAddress TLSSocketServer::Connection::GetAddress() const
@@ -1012,7 +1047,7 @@ int TLSSocketServer::Connection::GetSSLError()
     if (!ssl_) {
         return TlsSocket::TLS_ERR_SSL_NULL;
     }
-    return TlsSocket::TlsSocketError::TLS_ERR_SSL_BASE + SSL_get_error(ssl_, SSL_RET_CODE);
+    return MakeSslErrorCode(lastSslError_);
 }
 
 bool TLSSocketServer::Connection::StartTlsAccept(const TlsSocket::TLSConnectOptions &options)
@@ -1060,8 +1095,8 @@ int SSL_accept_with_retry(SSL* ssl)
     while (retryCount < MAX_RETRY) {
         result = SSL_accept(ssl);
         if (result != 1) {
-            int errorStatus = ConvertSSLError(ssl);
             int ssl_error = SSL_get_error(ssl, result);
+            int errorStatus = MakeSslErrorCode(ssl_error);
             if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
                 retryCount++;
                 struct timeval timeOut = {0, TIME_OUT_USEC};
@@ -1093,7 +1128,8 @@ bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectO
     int result = SSL_accept(ssl_);
 #endif
     if (result != 1) {
-        int errorStatus = ConvertSSLError(ssl_);
+        lastSslError_ = SSL_get_error(ssl_, result);
+        int errorStatus = MakeSslErrorCode(lastSslError_);
         NETSTACK_LOGE("SSL connect is error, errno is %{public}d, error info is %{public}s", errorStatus,
                       MakeSSLErrorString(errorStatus).c_str());
         return false;
@@ -1106,7 +1142,7 @@ bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectO
     std::string list = (cipherList == NULL) ? "" : cipherList;
     NETSTACK_LOGI("SSL_get_cipher_list: %{public}s", list.c_str());
     connectionConfiguration_.SetCipherSuite(list);
-    if (!SetSharedSigals()) {
+    if (!SetSharedSigalsLocked()) {
         NETSTACK_LOGE("Failed to set sharedSigalgs");
     }
     X509 *peerX509 = SSL_get_peer_certificate(ssl_);
@@ -1130,13 +1166,13 @@ bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectO
 
 bool TLSSocketServer::Connection::GetRemoteCertificateFromPeer(X509 *peerX509)
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    // Caller (StartShakingHands) already holds sslMutex_.
     if (SSL_get_verify_result(ssl_) == X509_V_OK) {
         NETSTACK_LOGE("SSL_get_verify_result ==X509_V_OK");
     }
 
     if (peerX509 == nullptr) {
-        int resErr = ConvertSSLError(ssl_);
+        int resErr = MakeSslErrorCode(lastSslError_);
         NETSTACK_LOGE("open fail errno, errno is %{public}d, error info is %{public}s", resErr,
                       MakeSSLErrorString(resErr).c_str());
         return false;
@@ -1196,94 +1232,124 @@ void TLSSocketServer::RemoveConnect(int socketFd)
     }
 }
 
-bool TLSSocketServer::RecvRemoteInfo(int socketFd, int index)
+void TLSSocketServer::RemoveConnectByClientID(int32_t clientId)
 {
-    {
-        std::shared_lock<std::shared_mutex> its_lock(connectMutex_);
-        for (auto it = clientIdConnections_.begin(); it != clientIdConnections_.end();) {
-            if (it->second == nullptr) {
-                NETSTACK_LOGE("tlsconnection is nullptr");
+    // Poll list entries are owned by the poll thread; they are reclaimed by DropFdFromPollList when
+    // POLLNVAL/POLLHUP is observed for the closed fd. Do not mutate fds_ from this thread.
+    std::unique_lock<std::shared_mutex> its_lock(connectMutex_);
+    auto it = clientIdConnections_.find(clientId);
+    if (it == clientIdConnections_.end()) {
+        return;
+    }
+    if (it->second != nullptr) {
+        it->second->MarkRemovedFromServer();
+    }
+    clientIdConnections_.erase(it);
+}
+
+bool TLSSocketServer::RecvLoop(const std::shared_ptr<Connection> &connection, int socketFd, int index)
+{
+    char buffer[MAX_BUFFER_SIZE];
+    for (;;) {
+        int len = connection->Recv(buffer, MAX_BUFFER_SIZE);
+        NETSTACK_LOGD("recv message size is %{public}d", len);
+        if (len > 0) {
+            Socket::SocketRemoteInfo remoteInfo;
+            remoteInfo.SetSize(len);
+            connection->MakeRemoteInfo(remoteInfo);
+            connection->CallOnMessageCallback(socketFd, std::string(buffer, len), remoteInfo);
+            fds_[index].events = POLLIN | POLLRDHUP | POLLERR;
+            if (!connection->HasPendingSslData()) {
                 return false;
             }
-            if (it->second->GetSocketFd() == socketFd) {
-                char buffer[MAX_BUFFER_SIZE];
-                if (memset_s(buffer, MAX_BUFFER_SIZE, 0, MAX_BUFFER_SIZE) != EOK) {
-                    NETSTACK_LOGE("memcpy_s failed");
-                    ++it;
-                    continue;
-                }
-                int len = it->second->Recv(buffer, MAX_BUFFER_SIZE);
-                NETSTACK_LOGE("revc message is size is %{public}d", len);
-                if (len > 0) {
-                    Socket::SocketRemoteInfo remoteInfo;
-                    remoteInfo.SetSize(len);
-                    it->second->MakeRemoteInfo(remoteInfo);
-                    std::string bufContent(buffer, len);
-                    it->second->CallOnMessageCallback(socketFd, bufContent, remoteInfo);
-                    return false;
-                } else if (len == 0) {
-                    NETSTACK_LOGE("tls connection is closed by peer, clientId: %{public}d, Fd: %{public}d",
-                        it->second->GetClientID(), socketFd);
-                    it->second->CallOnCloseCallback(socketFd);
-                    break;
-                } else {
-                    int resErr = it->second->GetSSLError();
-                    NETSTACK_LOGE("recv fail, clientId: %{public}d, Fd: %{public}d, "
-                        "ssl error is %{public}d, error info is %{public}s",
-                        it->second->GetClientID(), socketFd, resErr, MakeSSLErrorString(resErr).c_str());
-                    it->second->CallOnErrorCallback(resErr, MakeSSLErrorString(resErr));
-                    break;
-                }
-#if defined(CROSS_PLATFORM)
-                if (len == 0 &&  errno == 0) {
-                    NETSTACK_LOGI("A client left");
-                }
-#endif
-            } else {
-                ++it;
-            }
+            continue;
         }
+        if (len == 0) {
+            NETSTACK_LOGE("tls connection is closed by peer, clientId: %{public}d, Fd: %{public}d",
+                connection->GetClientID(), socketFd);
+            connection->CallOnCloseCallback(socketFd);
+            return true;
+        }
+        int sslErr = connection->GetLastSslError();
+        if (sslErr == SSL_ERROR_WANT_READ) {
+            fds_[index].events = POLLIN | POLLRDHUP | POLLERR;
+            return false;
+        }
+        if (sslErr == SSL_ERROR_WANT_WRITE) {
+            NETSTACK_LOGE("recv needs write retry, clientId: %{public}d, Fd: %{public}d",
+                          connection->GetClientID(), socketFd);
+            fds_[index].events = POLLIN | POLLRDHUP | POLLERR | POLLOUT;
+            return false;
+        }
+        int resErr = TlsSocket::TlsSocketError::TLS_ERR_SSL_BASE + sslErr;
+        NETSTACK_LOGE("recv fail, clientId: %{public}d, Fd: %{public}d, "
+            "ssl error is %{public}d, error info is %{public}s",
+            connection->GetClientID(), socketFd, resErr, MakeSSLErrorString(resErr).c_str());
+        connection->CallOnErrorCallback(resErr, MakeSSLErrorString(resErr));
+        connection->CallOnCloseCallback(socketFd);
+        return true;
+    }
+}
+
+bool TLSSocketServer::RecvRemoteInfo(int socketFd, int index)
+{
+    auto connection = GetConnectionBySocketFd(socketFd);
+    if (connection == nullptr || connection->IsRemovedFromServer()) {
+        RemoveConnect(socketFd);
+        return DropFdFromPollList(index);
+    }
+    if (!RecvLoop(connection, socketFd, index)) {
+        return false;
     }
     RemoveConnect(socketFd);
     return DropFdFromPollList(index);
 }
 
-void TLSSocketServer::Connection::CachedMessageCallback()
-{
-    int32_t socketFd = GetSocketFd();
-    if (socketFd < 0) {
-        NETSTACK_LOGE("socketFd is invalid to recv message");
-        return;
-    }
-    if (onMessageCallback_) {
-        while (!dataCache_->IsEmpty()) {
-            CacheInfo cache = dataCache_->Get();
-            onMessageCallback_(socketFd, cache.data, cache.remoteInfo);
-        }
-    }
-    NETSTACK_LOGD("Cached message is callbacked for socket %{public}d", socketFd);
-}
-
-void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, const std::string &data,
+void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, std::string data,
                                                         const Socket::SocketRemoteInfo &remoteInfo)
 {
-    OnMessageCallback CallBackfunc = nullptr;
+    (void)socketFd;
     {
-        if (onMessageCallback_) {
-            CallBackfunc = onMessageCallback_;
-        }
+        std::lock_guard<std::mutex> lock(messageMutex_);
+        dataCache_->Set({std::move(data), remoteInfo});
     }
+    DrainMessageCache();
+}
 
-    if (CallBackfunc) {
-        while (!dataCache_->IsEmpty()) {
-            CacheInfo cache = dataCache_->Get();
-            CallBackfunc(socketFd, cache.data, cache.remoteInfo);
+void TLSSocketServer::Connection::DrainMessageCache()
+{
+    for (;;) {
+        std::deque<CacheInfo> pending;
+        OnMessageCallback callback = nullptr;
+        int32_t socketFd = -1;
+        {
+            std::lock_guard<std::mutex> lock(messageMutex_);
+            if (drainingMessage_ || !onMessageCallback_) {
+                return;
+            }
+            drainingMessage_ = true;
+            callback = onMessageCallback_;
+            socketFd = GetSocketFd();
+            CacheInfo cache;
+            while (dataCache_->TryGet(cache)) {
+                pending.push_back(std::move(cache));
+            }
         }
-        CallBackfunc(socketFd, data, remoteInfo);
-    } else {
-        NETSTACK_LOGD("message callback is not registered");
-        CacheInfo cache = {data, remoteInfo};
-        dataCache_->Set(cache);
+        if (socketFd >= 0) {
+            for (const auto &cache : pending) {
+                callback(socketFd, cache.data, cache.remoteInfo);
+            }
+        } else if (!pending.empty()) {
+            NETSTACK_LOGE("drop %{public}d cached messages for invalid socketFd %{public}d",
+                          static_cast<int>(pending.size()), socketFd);
+        }
+        {
+            std::lock_guard<std::mutex> lock(messageMutex_);
+            drainingMessage_ = false;
+            if (dataCache_->IsEmpty()) {
+                return;
+            }
+        }
     }
 }
 
@@ -1297,9 +1363,14 @@ void TLSSocketServer::Connection::CallOnCloseCallback(const int32_t socketFd)
 {
     OnCloseCallback CallBackfunc = nullptr;
     {
-        if (onCloseCallback_) {
-            CallBackfunc = onCloseCallback_;
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        if (!onCloseCallback_) {
+            return;
         }
+        if (closeCallbackCalled_.exchange(true)) {
+            return;
+        }
+        CallBackfunc = onCloseCallback_;
     }
 
     if (CallBackfunc) {
@@ -1471,6 +1542,89 @@ void TLSSocketServer::WaitForRcvThdExit()
     sockRcvThdCon_.wait(lock, [this]() { return sockRcvExit_; });
 }
 
+int TLSSocketServer::GetPollErrorCode(int fd, uint16_t revents)
+{
+    if (revents & POLLNVAL) {
+        return EBADF;
+    }
+    if (!(revents & POLLERR)) {
+        return 0;
+    }
+    int soError = 0;
+    socklen_t soLen = sizeof(soError);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0 && soError != 0) {
+        return soError;
+    }
+    return EIO;
+}
+
+bool TLSSocketServer::HandlePollError(int index)
+{
+    int fd = fds_[index].fd;
+    auto connection = GetConnectionBySocketFd(fd);
+    if (connection != nullptr) {
+        uint16_t revents = static_cast<uint16_t>(fds_[index].revents);
+        int errCode = GetPollErrorCode(fd, revents);
+        if (errCode != 0) {
+            connection->CallOnErrorCallback(TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + errCode,
+                                            strerror(errCode));
+        }
+        connection->CallOnCloseCallback(fd);
+    }
+    RemoveConnect(fd);
+    return DropFdFromPollList(index);
+}
+
+bool TLSSocketServer::HandleClientPollEvent(int index)
+{
+    uint16_t revents = static_cast<uint16_t>(fds_[index].revents);
+    if (revents & POLLIN) {
+        return RecvRemoteInfo(fds_[index].fd, index);
+    }
+#if !defined(CROSS_PLATFORM)
+    if (revents & (POLLRDHUP | POLLERR | POLLNVAL | POLLHUP)) {
+        return HandlePollError(index);
+    }
+#else
+    if (revents & (POLLERR | POLLNVAL | POLLHUP)) {
+        return HandlePollError(index);
+    }
+#endif
+    if (revents & POLLOUT) {
+        return RecvRemoteInfo(fds_[index].fd, index);
+    }
+    return false;
+}
+
+void TLSSocketServer::PollLoop(const TlsSocket::TLSConnectOptions &tlsListenOptions)
+{
+    InitPollList(listenSocketFd_);
+    bool exitLoop = false;
+    while (isRunning_.load() && !exitLoop) {
+        int ret = poll(fds_, userCounter_.load() + 1, POLL_WAIT_TIME);
+        if (ret < 0) {
+            int resErr = ConvertErrno();
+            NETSTACK_LOGE("Poll ERROR");
+            CallOnErrorCallback(resErr, MakeErrnoString());
+            break;
+        }
+        if (ret == 0) {
+            continue;
+        }
+        for (int i = 0; i < userCounter_.load() + 1; ++i) {
+            if (fds_[i].fd == listenSocketFd_ && (static_cast<uint16_t>(fds_[i].revents) & POLLIN)) {
+                ProcessTcpAccept(tlsListenOptions, userCounter_.load() + 1);
+            } else if (fds_[i].revents != 0) {
+                exitLoop = HandleClientPollEvent(i);
+            }
+            if (exitLoop) {
+                break;
+            }
+        }
+    }
+    isRunning_ = false;
+}
+
 void TLSSocketServer::PollThread(const TlsSocket::TLSConnectOptions &tlsListenOptions)
 {
     int on = 1;
@@ -1493,35 +1647,7 @@ void TLSSocketServer::PollThread(const TlsSocket::TLSConnectOptions &tlsListenOp
 #else
         pthread_setname_np(pthread_self(), TLS_SOCKET_SERVER_READ);
 #endif
-        InitPollList(listenSocketFd_);
-        bool exitLoop = false;
-        while (isRunning_ && !exitLoop) {
-            int ret = poll(fds_, userCounter_.load() + 1, POLL_WAIT_TIME);
-            if (ret < 0) {
-                int resErr = ConvertErrno();
-                NETSTACK_LOGE("Poll ERROR");
-                CallOnErrorCallback(resErr, MakeErrnoString());
-                break;
-            }
-            if (ret == 0) {
-                continue;
-            }
-            for (int i = 0; i < userCounter_.load() + 1; ++i) {
-                if ((fds_[i].fd == listenSocketFd_) && (static_cast<uint16_t>(fds_[i].revents) & POLLIN)) {
-                    ProcessTcpAccept(tlsOption, userCounter_.load() + 1);
-#if !defined(CROSS_PLATFORM)
-                } else if ((static_cast<uint16_t>(fds_[i].revents) & POLLRDHUP) ||
-                           (static_cast<uint16_t>(fds_[i].revents) & (POLLERR | POLLNVAL))) {
-#else
-                } else if ((static_cast<uint16_t>(fds_[i].revents) & (POLLERR | POLLNVAL))) {
-#endif
-                    RemoveConnect(fds_[i].fd);
-                    exitLoop = DropFdFromPollList(i);
-                } else if (static_cast<uint16_t>(fds_[i].revents) & POLLIN) {
-                    exitLoop = RecvRemoteInfo(fds_[i].fd, i);
-                }
-            }
-        }
+        PollLoop(tlsOption);
         isRunning_ = false;
         pollThreadRunning_ = false;
         NotifyRcvThdExit();

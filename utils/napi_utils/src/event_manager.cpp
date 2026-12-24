@@ -40,6 +40,9 @@ void EventManager::AddListener(napi_env env, const std::string &type, napi_value
                                bool asyncCallback)
 {
     std::unique_lock<std::shared_mutex> lock(mutexForListenersAndEmitByUv_);
+    if (env != nullptr) {
+        env_ = env;
+    }
     auto it = std::remove_if(listeners_.begin(), listeners_.end(),
         [type](const std::shared_ptr<EventListener> &listener) -> bool { return listener->MatchType(type); });
     if (it != listeners_.end()) {
@@ -47,6 +50,12 @@ void EventManager::AddListener(napi_env env, const std::string &type, napi_value
     }
     auto listener = std::make_shared<EventListener>(GetCurrentThreadId(), env, type, callback, once, asyncCallback);
     listeners_.emplace_back(std::move(listener));
+}
+
+napi_env EventManager::GetEnv() const
+{
+    std::shared_lock<std::shared_mutex> lock(mutexForListenersAndEmitByUv_);
+    return env_;
 }
 
 void EventManager::DeleteListener(const std::string &type, napi_value callback)

@@ -406,7 +406,12 @@ bool TLSSocketServerExec::ExecClose(TLSServerCloseContext *context)
         context->SetError(TlsSocket::TLS_ERR_SYS_EINVAL, TlsSocket::MakeErrorMessage(TlsSocket::TLS_ERR_SYS_EINVAL));
         return false;
     }
-    if (!connection->Close()) {
+    int32_t clientId = connection->GetClientID();
+    int32_t socketFd = connection->GetSocketFd();
+    bool closed = connection->Close();
+    tlsSocketServer->RemoveConnectByClientID(clientId);
+    connection->CallOnCloseCallback(socketFd);
+    if (!closed) {
         int resErr = connection->GetSSLError();
         NETSTACK_LOGE("close error is %{public}d %{public}d", resErr, errno);
         tlsSocketServer->ReportError(resErr, TlsSocket::MakeSSLErrorString(resErr));

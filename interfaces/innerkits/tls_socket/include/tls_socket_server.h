@@ -35,13 +35,16 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <shared_mutex>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <unistd.h>
 #include <vector>
 
@@ -400,8 +403,12 @@ public:
          */
         void OffMessage();
 
-        void CallOnMessageCallback(int32_t socketFd, const std::string &data,
+        void CallOnMessageCallback(int32_t socketFd, std::string data,
                                    const Socket::SocketRemoteInfo &remoteInfo);
+
+        bool HasPendingSslData();
+
+        int GetLastSslError();
 
         void SetClientID(int32_t clientID);
 
@@ -450,6 +457,16 @@ public:
                 std::lock_guard l(mutex_);
                 return cacheDeque_.empty();
             }
+            bool TryGet(CacheInfo &cache)
+            {
+                std::lock_guard l(mutex_);
+                if (cacheDeque_.empty()) {
+                    return false;
+                }
+                cache = std::move(cacheDeque_.front());
+                cacheDeque_.pop_front();
+                return true;
+            }
 
         private:
             std::deque<CacheInfo> cacheDeque_;
@@ -464,12 +481,15 @@ public:
         bool StartShakingHands(const TlsSocket::TLSConnectOptions &options);
         bool GetRemoteCertificateFromPeer(X509 *peerX509);
         bool SetRemoteCertRawData(X509 *peerX509);
-        void CachedMessageCallback();
+        bool SetSharedSigalsLocked();
+        void DrainMessageCache();
 
     private:
         mutable std::shared_mutex sslMutex_;
         ssl_st *ssl_ = nullptr;
-        int32_t socketFd_ = -1;
+        std::atomic<bool> closing_{false};
+        std::atomic<int32_t> socketFd_{-1};
+        int lastSslError_ = 0;
 
         TlsSocket::TLSContextServer tlsContext_;
         TlsSocket::TLSConfiguration connectionConfiguration_;
@@ -489,6 +509,10 @@ public:
         int32_t clientID_ = 0;
         OnMessageCallback onMessageCallback_;
         std::shared_ptr<DataCache> dataCache_ = std::make_shared<DataCache>();
+        std::mutex messageMutex_;
+        bool drainingMessage_ = false;
+        std::atomic<bool> closeCallbackCalled_{false};
+        std::mutex callbackMutex_;
     };
 
 private:
@@ -506,7 +530,7 @@ private:
     void GetAddr(const Socket::NetAddress &address, sockaddr_in *addr4, sockaddr_in6 *addr6, sockaddr **addr,
                  socklen_t *len);
     static constexpr const size_t MAX_ERROR_LEN = 128;
-    static constexpr const size_t MAX_BUFFER_SIZE = 8192;
+    static constexpr const size_t MAX_BUFFER_SIZE = 16384;
 
     void PollThread(const TlsSocket::TLSConnectOptions &tlsListenOptions);
     void NotifyRcvThdExit();
@@ -531,6 +555,11 @@ private:
     void ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsListenOptions, int clientId);
     bool DropFdFromPollList(int &fd_index);
     void InitPollList(const int &listendFd);
+    bool RecvLoop(const std::shared_ptr<Connection> &connection, int socketFd, int index);
+    int GetPollErrorCode(int fd, uint16_t revents);
+    bool HandlePollError(int index);
+    bool HandleClientPollEvent(int index);
+    void PollLoop(const TlsSocket::TLSConnectOptions &tlsListenOptions);
 
     pollfd fds_[USER_LIMIT + 1];
     std::atomic<bool> isRunning_ = false;
@@ -542,6 +571,7 @@ public:
     int GetConnectionClientCount();
 
     void RemoveConnect(int socketFd);
+    void RemoveConnectByClientID(int32_t clientId);
 
     /**
      * Get the socketFd of the connection

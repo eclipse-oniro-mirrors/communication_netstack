@@ -67,6 +67,8 @@ public:
 
     void AddListener(napi_env env, const std::string &type, napi_value callback, bool once, bool asyncCallback);
 
+    [[nodiscard]] napi_env GetEnv() const;
+
     void DeleteListener(const std::string &type, napi_value callback);
 
     void Emit(const std::string &type, const std::pair<napi_value, napi_value> &argv);
@@ -176,7 +178,7 @@ public:
 
     [[nodiscard]] uint32_t GetMaxConnForOneClient() const;
 private:
-    std::shared_mutex mutexForListenersAndEmitByUv_;
+    mutable std::shared_mutex mutexForListenersAndEmitByUv_;
     std::shared_mutex dataMutex_;
     std::mutex dataQueueMutex_;
     std::list<std::shared_ptr<EventListener>> listeners_;
