@@ -22,6 +22,10 @@ namespace OHOS {
 namespace NetStack {
 namespace HttpInterceptor {
 
+using HttpInterceptorMgrCreator = void *(*)();
+
+void *GetSharedHttpInterceptorMgrInstance(HttpInterceptorMgrCreator creator);
+
 struct HttpInterceptorSnapshot {
     bool valid = false;
     bool hasTiming = false;

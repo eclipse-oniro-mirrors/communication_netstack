@@ -15,6 +15,7 @@
 
 #include "http_interceptor_snapshot.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -77,6 +78,23 @@ struct CallbackScope final {
 };
 
 } // namespace
+
+void *GetSharedHttpInterceptorMgrInstance(HttpInterceptorMgrCreator creator)
+{
+    static std::mutex createMutex;
+    static std::atomic<void *> instance { nullptr };
+    void *ptr = instance.load(std::memory_order_acquire);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+    std::lock_guard<std::mutex> lock(createMutex);
+    ptr = instance.load(std::memory_order_relaxed);
+    if (ptr == nullptr && creator != nullptr) {
+        ptr = creator();
+        instance.store(ptr, std::memory_order_release);
+    }
+    return ptr;
+}
 
 void HttpInterceptorSnapshotStore::RegisterResponse(const OH_Http_Interceptor_Response *response)
 {

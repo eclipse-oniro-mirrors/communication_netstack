@@ -22,10 +22,17 @@
 
 namespace OHOS::NetStack::HttpInterceptor {
 
-HttpInterceptorMgr &HttpInterceptorMgr::GetInstance()
+namespace {
+void *CreateHttpInterceptorMgrInstance()
 {
     static std::shared_ptr<HttpInterceptorMgr> instance = std::make_shared<HttpInterceptorMgr>();
-    return *instance;
+    return instance.get();
+}
+} // namespace
+
+HttpInterceptorMgr &HttpInterceptorMgr::GetInstance()
+{
+    return *static_cast<HttpInterceptorMgr *>(GetSharedHttpInterceptorMgrInstance(CreateHttpInterceptorMgrInstance));
 }
 
 std::shared_ptr<OH_Http_Interceptor_Request> HttpInterceptorMgr::CreateHttpInterceptorRequest()
