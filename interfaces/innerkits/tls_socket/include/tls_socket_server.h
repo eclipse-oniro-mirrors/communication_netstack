@@ -34,6 +34,7 @@
 #include <any>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -52,6 +53,9 @@ namespace OHOS {
 namespace NetStack {
 namespace TlsSocketServer {
 constexpr int USER_LIMIT = 10;
+// Bounded pre-listener message cache: replay on registration, but never grow without limit.
+constexpr std::size_t MAX_CACHED_MESSAGE_BYTES = 8 * 1024 * 1024;
+constexpr std::size_t MAX_CACHED_MESSAGE_COUNT = 512;
 struct CacheInfo {
     std::string data;
     Socket::SocketRemoteInfo remoteInfo;
@@ -451,11 +455,26 @@ public:
             {
                 std::lock_guard l(mutex_);
                 cacheDeque_.emplace_back(data);
+                std::size_t totalBytes = 0;
+                for (const auto &cache : cacheDeque_) {
+                    totalBytes += cache.data.size();
+                }
+                while (!cacheDeque_.empty() &&
+                       (cacheDeque_.size() > MAX_CACHED_MESSAGE_COUNT ||
+                        totalBytes > MAX_CACHED_MESSAGE_BYTES)) {
+                    totalBytes -= cacheDeque_.front().data.size();
+                    cacheDeque_.pop_front();
+                }
             }
             bool IsEmpty()
             {
                 std::lock_guard l(mutex_);
                 return cacheDeque_.empty();
+            }
+            void Clear()
+            {
+                std::lock_guard l(mutex_);
+                cacheDeque_.clear();
             }
             bool TryGet(CacheInfo &cache)
             {
@@ -489,7 +508,7 @@ public:
         ssl_st *ssl_ = nullptr;
         std::atomic<bool> closing_{false};
         std::atomic<int32_t> socketFd_{-1};
-        int lastSslError_ = 0;
+        std::atomic<int> lastSslError_{0};
 
         TlsSocket::TLSContextServer tlsContext_;
         TlsSocket::TLSConfiguration connectionConfiguration_;
@@ -556,6 +575,9 @@ private:
     bool DropFdFromPollList(int &fd_index);
     void InitPollList(const int &listendFd);
     bool RecvLoop(const std::shared_ptr<Connection> &connection, int socketFd, int index);
+    std::shared_ptr<Connection> GetConnectionBySlot(int index);
+    int32_t GetSlotClientId(int index) const;
+    void SetSlotClientId(int index, int32_t clientId);
     int GetPollErrorCode(int fd, uint16_t revents);
     bool HandlePollError(int index);
     bool HandleClientPollEvent(int index);
