@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "epoller.h"
+#include "netstack_log.h"
 
 namespace OHOS::NetStack::HttpOverCurl {
 
@@ -29,6 +30,9 @@ struct ManualResetEvent {
     ManualResetEvent()
     {
         underlying_ = eventfd(0, 0);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
 #ifdef HTTP_HANDOVER_FEATURE
@@ -39,16 +43,24 @@ struct ManualResetEvent {
         } else {
             underlying_ = eventfd(0, 0);
         }
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 #endif
 
     ~ManualResetEvent()
     {
-        close(underlying_);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_CLOSE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
     ManualResetEvent(const ManualResetEvent &) = delete;
-    ManualResetEvent(ManualResetEvent &&other) = default;
+    ManualResetEvent(ManualResetEvent &&other) noexcept : underlying_(other.underlying_)
+    {
+        other.underlying_ = -1;
+    }
 
     void RegisterForPolling(Epoller &poller) const
     {

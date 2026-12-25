@@ -22,6 +22,7 @@
 #endif
 
 #include "tls_socket_server.h"
+#include "netstack_log.h"
 
 namespace OHOS {
 namespace NetStack {
@@ -71,6 +72,9 @@ HWTEST_F(TlsSocketServerMockBranchTest, TestClose004, testing::ext::TestSize.Lev
     SSL *ssl = SSL_new(ctx);
     connection->ssl_ = (SSL *)ssl;
     connection->socketFd_ = socket(AF_INET, SOCK_STREAM, 0);
+    if (connection->socketFd_ >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(connection->socketFd_, NETSTACK_FDSAN_TAG);
+    }
     EXPECT_FALSE(connection->Close());
 }
 

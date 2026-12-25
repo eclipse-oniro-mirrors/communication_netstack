@@ -32,6 +32,7 @@
 #include "tls_key.h"
 #include "tls_socket.h"
 #include "tls_socket_server.h"
+#include "netstack_log.h"
 #include <openssl/ssl.h>
 
 namespace OHOS {
@@ -400,6 +401,7 @@ HWTEST_F(TlsSocketServerBranchTest, TlsSocketServerBranchTest034, testing::ext::
     EXPECT_TRUE(connection != nullptr);
     int fds[2];
     EXPECT_EQ(pipe(fds), 0);
+    NETSTACK_FDSAN_EXCHANGE(fds[0], NETSTACK_FDSAN_TAG);
     connection->socketFd_ = fds[0];
     connection->ssl_ = nullptr;
     bool ret = connection->Close();

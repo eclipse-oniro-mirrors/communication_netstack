@@ -165,7 +165,7 @@ bool HasInternetPermission()
         return false;
     }
     if (testSock >= 0) {
-        close(testSock);
+        NETSTACK_FDSAN_CLOSE(testSock, 0);
     }
     return true;
 #else

@@ -498,7 +498,7 @@ int UDPSocket::Bind(const NetAddress &address)
     if (setsockopt(socketFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
         NETSTACK_LOGE("set SO_REUSEADDR failed, fd: %{public}d, errno: %{public}d.", socketFd_, errno);
         int32_t savedErrno = errno;
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
         return ConvertSocketClientErrno(savedErrno);
     }
@@ -508,13 +508,13 @@ int UDPSocket::Bind(const NetAddress &address)
     if (!ExecCommonUtils::MakeSockAddr(address, bindAddr_, bindAddrLen_)) {
         NETSTACK_LOGE("MakeSockAddr failed, errno: %{public}d.", errno);
         int32_t savedErrno = errno;
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
         return ConvertSocketClientErrno(savedErrno);
     }
     if (!DoBindWithRetry()) {
         int32_t savedErrno = errno;
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
         return ConvertSocketClientErrno(savedErrno);
     }
@@ -638,7 +638,7 @@ int UDPSocket::Close()
         socks5Instance_.reset();
     }
     if (socketFd_ >= 0) {
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
     }
     state_.SetIsBound(false);
@@ -750,7 +750,7 @@ int MulticastSocket::AddMembership(const NetAddress &multicastAddress)
     state_.SetIsConnected(false);
 
     if (!JoinMulticastGroup(multicastAddress) || !BindMulticastAddr(multicastAddress)) {
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
         return ConvertSocketClientErrno(errno);
     }
@@ -856,7 +856,7 @@ int MulticastSocket::DropMembership(const NetAddress &multicastAddress)
         return PARAM_ERROR_CODE;
     }
 
-    if (close(socketFd_) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG) < 0) {
         NETSTACK_LOGE("sock closed failed, socket is %{public}d, errno is %{public}d", socketFd_, errno);
         return ConvertSocketClientErrno(errno);
     }

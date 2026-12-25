@@ -194,7 +194,7 @@ int TCPSocketConnection::Close()
         std::lock_guard<std::mutex> lock(mutex_);
         if (socketFd_ >= 0) {
             shutdown(socketFd_, SHUT_RDWR);
-            close(socketFd_);
+            NETSTACK_FDSAN_CLOSE(socketFd_, 0);
             socketFd_ = -1;
         }
         messageCallbackCv_.notify_all();
@@ -473,7 +473,7 @@ bool TCPSocketServer::InitNewClient(int connectFD, int &clientId)
     if (conn == nullptr) {
         NETSTACK_LOGE("AddConnection failed, fd: %{public}d", connectFD);
         shutdown(connectFD, SHUT_RDWR);
-        close(connectFD);
+        NETSTACK_FDSAN_CLOSE(connectFD, 0);
         return false;
     }
     NETSTACK_LOGI("New client accepted, fd: %{public}d, clientId: %{public}d", connectFD, clientId);
@@ -550,13 +550,13 @@ int TCPSocketServer::Listen(const NetAddress &address)
     }
     listenFd_ = sock;
     if (!ServerBind(address)) {
-        close(listenFd_);
+        NETSTACK_FDSAN_CLOSE(listenFd_, NETSTACK_FDSAN_TAG);
         listenFd_ = -1;
         return ConvertSocketServerErrno(errno);
     }
     if (listen(listenFd_, USER_LIMIT) < 0) {
         NETSTACK_LOGE("tcp server listen error");
-        close(listenFd_);
+        NETSTACK_FDSAN_CLOSE(listenFd_, NETSTACK_FDSAN_TAG);
         listenFd_ = -1;
         return ConvertSocketServerErrno(errno);
     }
@@ -584,7 +584,7 @@ int TCPSocketServer::Close()
     isRunning_ = false;
     if (listenFd_ >= 0) {
         shutdown(listenFd_, SHUT_RDWR);
-        close(listenFd_);
+        NETSTACK_FDSAN_CLOSE(listenFd_, NETSTACK_FDSAN_TAG);
         listenFd_ = -1;
         NETSTACK_LOGI("close all listenfd");
         isClosed_ = true;

@@ -25,6 +25,11 @@
 
 #define LOG_DOMAIN 0xD0015B0
 
+// fdsan owner tag: use hilog domain as the business tag
+#ifndef NETSTACK_FDSAN_TAG
+#define NETSTACK_FDSAN_TAG fdsan_create_owner_tag(FDSAN_OWNER_TYPE_DEFAULT, LOG_DOMAIN)
+#endif
+
 #define LOG_TAG "NETSTACK"
 
 #include "hilog/log.h"
@@ -77,6 +82,23 @@ static void NetStackPrintLog(const char *fmt, ...)
 #define NETSTACK_CORE_HILOG_PRINT(Level, fmt, ...) NetStackPrintLog("NETSTACK %s " fmt, #Level, ##__VA_ARGS__)
 
 #endif /* !defined(_WIN32) && !defined(__APPLE__) && !defined(LINUX_PLATFORM) */
+
+#ifndef NETSTACK_FDSAN_TAG
+#define NETSTACK_FDSAN_TAG 0ULL
+#endif
+
+// fdsan is only available on OHOS targets; host builds (LINUX_PLATFORM) fall back to close().
+#if defined(_WIN32) || defined(__APPLE__) || defined(LINUX_PLATFORM)
+#define NETSTACK_FDSAN_EXCHANGE(fd, tag) ((void)0)
+#define NETSTACK_FDSAN_CLOSE(fd, tag) close(fd)
+#define NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(fd) close(fd)
+#define NETSTACK_FDSAN_IS_OWNED(fd) true
+#else
+#define NETSTACK_FDSAN_EXCHANGE(fd, tag) fdsan_exchange_owner_tag((fd), 0, (tag))
+#define NETSTACK_FDSAN_CLOSE(fd, tag) fdsan_close_with_tag((fd), (tag))
+#define NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(fd) fdsan_close_with_tag((fd), fdsan_get_owner_tag((fd)))
+#define NETSTACK_FDSAN_IS_OWNED(fd) (fdsan_get_owner_tag((fd)) == (NETSTACK_FDSAN_TAG))
+#endif
 
 #define NETSTACK_LOGE(fmt, ...) NETSTACK_HILOG_PRINT(ERROR, fmt, ##__VA_ARGS__)
 

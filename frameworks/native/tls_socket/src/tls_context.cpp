@@ -471,7 +471,7 @@ void TLSContext::CloseCtx()
         }
         int sslFd = SSL_get_fd(ctxSsl_);
         if (sslFd >= 0) {
-            close(sslFd);
+            NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(sslFd);
         }
         SSL_free(ctxSsl_);
         ctxSsl_ = nullptr;
