@@ -19,6 +19,9 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <netinet/tcp.h>
 #include <numeric>
 #include <openssl/err.h>
@@ -87,6 +90,9 @@ std::string MakeSSLErrorString(int error)
     ERR_error_string_n(error - TlsSocket::TlsSocketError::TLS_ERR_SSL_BASE, err, sizeof(err));
     return err;
 }
+
+std::mutex g_slotMutex;
+std::unordered_map<const TLSSocketServer *, std::vector<int32_t>> g_slotClientIds;
 #if UNITTEST
 #else
 } // namespace
@@ -123,6 +129,10 @@ TLSSocketServer::~TLSSocketServer()
     }
     WaitForRcvThdExit();
     clientIdConnections_.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        g_slotClientIds.erase(this);
+    }
 }
 
 void TLSSocketServer::Listen(const TlsSocket::TLSConnectOptions &tlsListenOptions, const ListenCallback &callback)
@@ -789,7 +799,7 @@ int TLSSocketServer::Connection::Recv(char *buffer, int maxBufferSize)
 {
     // SSL_read is only issued by the poll thread; Send/Close take the write lock so reads and writes
     // on the same SSL object are serialized.
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    std::unique_lock<std::shared_mutex> lock(sslMutex_);
     if (!ssl_ || closing_) {
         NETSTACK_LOGE("ssl is null or closing");
         lastSslError_ = SSL_ERROR_ZERO_RETURN;
@@ -982,6 +992,7 @@ bool TLSSocketServer::Connection::SetSharedSigalsLocked()
 
 ssl_st *TLSSocketServer::Connection::GetSSL() const
 {
+    std::shared_lock<std::shared_mutex> lock(sslMutex_);
     return ssl_;
 }
 
@@ -1105,7 +1116,7 @@ int SSL_accept_with_retry(SSL* ssl)
 
 bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectOptions &options)
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    std::unique_lock<std::shared_mutex> lock(sslMutex_);
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         return false;
@@ -1253,6 +1264,8 @@ bool TLSSocketServer::RecvLoop(const std::shared_ptr<Connection> &connection, in
             NETSTACK_LOGE("tls connection is closed by peer, clientId: %{public}d, Fd: %{public}d",
                 connection->GetClientID(), socketFd);
             connection->CallOnCloseCallback(socketFd);
+            // Peer closed the TLS stream: release ssl/fd and mark the connection unusable.
+            (void)connection->Close();
             return true;
         }
         int sslErr = connection->GetLastSslError();
@@ -1272,21 +1285,27 @@ bool TLSSocketServer::RecvLoop(const std::shared_ptr<Connection> &connection, in
             connection->GetClientID(), socketFd, resErr, MakeSSLErrorString(resErr).c_str());
         connection->CallOnErrorCallback(resErr, MakeSSLErrorString(resErr));
         connection->CallOnCloseCallback(socketFd);
+        // Fatal SSL error: release ssl/fd so later sends fail instead of writing to a dead stream.
+        (void)connection->Close();
         return true;
     }
 }
 
 bool TLSSocketServer::RecvRemoteInfo(int socketFd, int index)
 {
-    auto connection = GetConnectionBySocketFd(socketFd);
-    if (connection == nullptr || connection->IsRemovedFromServer()) {
-        RemoveConnect(socketFd);
+    auto connection = GetConnectionBySlot(index);
+    if (connection == nullptr) {
+         return DropFdFromPollList(index);
+     }
+    if (connection->IsRemovedFromServer()) {
+        RemoveConnectByClientID(connection->GetClientID());
         return DropFdFromPollList(index);
     }
+    int32_t clientId = connection->GetClientID();
     if (!RecvLoop(connection, socketFd, index)) {
         return false;
     }
-    RemoveConnect(socketFd);
+    RemoveConnectByClientID(clientId);
     return DropFdFromPollList(index);
 }
 
@@ -1310,6 +1329,7 @@ void TLSSocketServer::Connection::DrainMessageCache()
         {
             std::lock_guard<std::mutex> lock(messageMutex_);
             if (drainingMessage_ || !onMessageCallback_) {
+                // Keep messages cached until a listener registers; Set() enforces the bound.
                 return;
             }
             drainingMessage_ = true;
@@ -1469,6 +1489,7 @@ void TLSSocketServer::SetTlsConnectionSecureOptions(const TlsSocket::TLSConnectO
     fds_[g_userCounter].events = POLLIN | POLLRDHUP | POLLERR;
 #endif
     fds_[g_userCounter].revents = 0;
+    SetSlotClientId(g_userCounter, clientID);
     AddConnect(connectFD, connection);
     CallOnConnectCallback(clientID);
     NETSTACK_LOGI("New client come in, fd is %{public}d", connectFD);
@@ -1491,12 +1512,15 @@ bool TLSSocketServer::DropFdFromPollList(int &fd_index)
         // index 0 is for listen only
         fds_[0].fd = -1;
         fds_[0].events = 0;
+        SetSlotClientId(0, 0);
         NETSTACK_LOGI("drop listenFd from poll List, g_userCounter = %{public}d", g_userCounter.load());
     } else {
         // remove the fd_index, and insert the last index
         fds_[fd_index].fd = fds_[g_userCounter].fd;
+        SetSlotClientId(fd_index, GetSlotClientId(g_userCounter));
         fds_[g_userCounter].fd = -1;
         fds_[g_userCounter].events = 0;
+        SetSlotClientId(g_userCounter, 0);
         fd_index--;
         g_userCounter--;
         NETSTACK_LOGI("drop clientFd from poll List, g_userCounter = %{public}d", g_userCounter.load());
@@ -1508,6 +1532,52 @@ bool TLSSocketServer::DropFdFromPollList(int &fd_index)
     }
     return true;
 }
+
+int32_t TLSSocketServer::GetSlotClientId(int index) const
+{
+    if (index < 0 || index > USER_LIMIT) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_slotMutex);
+    auto it = g_slotClientIds.find(this);
+    if (it == g_slotClientIds.end() || static_cast<size_t>(index) >= it->second.size()) {
+        return 0;
+    }
+    return it->second[index];
+}
+
+void TLSSocketServer::SetSlotClientId(int index, int32_t clientId)
+{
+    if (index < 0 || index > USER_LIMIT) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_slotMutex);
+    auto &slots = g_slotClientIds[this];
+    if (slots.size() <= static_cast<size_t>(index)) {
+        slots.resize(USER_LIMIT + 1, 0);
+    }
+    slots[index] = clientId;
+}
+
+std::shared_ptr<TLSSocketServer::Connection> TLSSocketServer::GetConnectionBySlot(int index)
+{
+    if (index <= 0 || index > USER_LIMIT) {
+        return nullptr;
+    }
+    int32_t clientId = GetSlotClientId(index);
+    if (clientId <= 0) {
+        return nullptr;
+    }
+    auto connection = GetConnectionByClientID(clientId);
+    if (connection == nullptr) {
+        return nullptr;
+    }
+    if (connection->GetSocketFd() != fds_[index].fd) {
+        return nullptr;
+    }
+    return connection;
+}
+
 void TLSSocketServer::NotifyRcvThdExit()
 {
     std::unique_lock<std::mutex> lock(sockRcvThdMtx_);
@@ -1541,7 +1611,7 @@ int TLSSocketServer::GetPollErrorCode(int fd, uint16_t revents)
 bool TLSSocketServer::HandlePollError(int index)
 {
     int fd = fds_[index].fd;
-    auto connection = GetConnectionBySocketFd(fd);
+    auto connection = GetConnectionBySlot(index);
     if (connection != nullptr) {
         uint16_t revents = static_cast<uint16_t>(fds_[index].revents);
         int errCode = GetPollErrorCode(fd, revents);
@@ -1550,8 +1620,8 @@ bool TLSSocketServer::HandlePollError(int index)
                                             strerror(errCode));
         }
         connection->CallOnCloseCallback(fd);
+        RemoveConnectByClientID(connection->GetClientID());
     }
-    RemoveConnect(fd);
     return DropFdFromPollList(index);
 }
 
