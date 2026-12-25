@@ -89,7 +89,8 @@ public:
 
     [[nodiscard]] bool IsSocketEverCreated();
 
-    void EmitByUvWithoutCheckShared(const std::string &type, void *data, void(Handler)(uv_work_t *, int status));
+    void EmitByUvWithoutCheckShared(const std::string &type, void *data, void(Handler)(uv_work_t *, int status),
+                                    void (*deleter)(void *) = nullptr);
 
     void EmitWithoutUV(const std::string &type, void *data,
         napi_value (*MakeJsValue)(napi_env, const std::shared_ptr<EventManager> &));
@@ -295,9 +296,10 @@ struct UvWorkWrapperShared {
     UvWorkWrapperShared() = delete;
 
     UvWorkWrapperShared(void *theData, napi_env theEnv, std::string eventType,
-                        const std::shared_ptr<EventManager> &eventManager);
+                        const std::shared_ptr<EventManager> &eventManager, void (*dataDeleter)(void *) = nullptr);
 
     void *data = nullptr;
+    void (*deleter)(void *) = nullptr;
     napi_env env = nullptr;
     std::string type;
     std::shared_ptr<EventManager> manager;
