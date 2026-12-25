@@ -643,13 +643,21 @@ void CreateUvQueueWork(napi_env env, void *data, void(handler)(uv_work_t *, int 
     uv_loop_s *loop = nullptr;
     if (!IsEnvValid(env)) {
         NETSTACK_LOGE("the env is invalid");
-        delete static_cast<UvWorkWrapperShared *>(data);
+        auto wrapper = static_cast<UvWorkWrapperShared *>(data);
+        if (wrapper != nullptr && wrapper->deleter != nullptr) {
+            wrapper->deleter(wrapper->data);
+        }
+        delete wrapper;
         return;
     }
     napi_get_uv_event_loop(env, &loop);
     if (!loop) {
         NETSTACK_LOGE("napi get uv event loop is null");
-        delete static_cast<UvWorkWrapperShared *>(data);
+        auto wrapper = static_cast<UvWorkWrapperShared *>(data);
+        if (wrapper != nullptr && wrapper->deleter != nullptr) {
+            wrapper->deleter(wrapper->data);
+        }
+        delete wrapper;
         return;
     }
 
@@ -660,7 +668,11 @@ void CreateUvQueueWork(napi_env env, void *data, void(handler)(uv_work_t *, int 
         loop, work, [](uv_work_t *) {}, handler, uv_qos_default);
     if (ret != 0) {
         NETSTACK_LOGE("uv_queue_work_with_qos error = %{public}d, manual delete", ret);
-        delete static_cast<UvWorkWrapperShared *>(work->data);
+        auto wrapper = static_cast<UvWorkWrapperShared *>(work->data);
+        if (wrapper != nullptr && wrapper->deleter != nullptr) {
+            wrapper->deleter(wrapper->data);
+        }
+        delete wrapper;
         delete work;
     }
 }
