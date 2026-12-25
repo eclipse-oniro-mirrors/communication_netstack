@@ -21,7 +21,9 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <cerrno>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <napi/native_api.h>
@@ -209,12 +211,14 @@ struct OrderedAsyncHandleData {
 
 std::mutex g_orderedChannelsMutex;
 std::unordered_map<napi_env, std::shared_ptr<OrderedMessageChannel>> g_orderedChannels;
+std::unordered_set<napi_env> g_cleanedEnvs;
 constexpr size_t MAX_ORDERED_MESSAGE_QUEUE = 1024;
 
 enum class OrderedPushResult {
     PUSHED,
     UNAVAILABLE,
     DROPPED,
+    OVERFLOW,
 };
 
 void EmitMessageOnLoop(napi_env env, const std::shared_ptr<EventManager> &manager,
@@ -282,6 +286,7 @@ void CleanupOrderedMessageChannel(void *arg)
             return;
         }
         channel = it->second;
+        g_cleanedEnvs.insert(rawChannel->env);
         g_orderedChannels.erase(it);
     }
     std::deque<OrderedMessageItem> local;
@@ -333,6 +338,7 @@ bool EnsureOrderedMessageAsync(napi_env env)
     uv_unref(reinterpret_cast<uv_handle_t *>(async));
     channel->async = async;
     g_orderedChannels[env] = channel;
+    g_cleanedEnvs.erase(env);
     if (napi_add_env_cleanup_hook(env, CleanupOrderedMessageChannel, channel.get()) != napi_ok) {
         // handleData owns a shared_ptr to channel, so channel stays alive until the uv_close callback.
         g_orderedChannels.erase(env);
@@ -346,12 +352,18 @@ OrderedPushResult PushOrderedMessage(napi_env env, const std::shared_ptr<EventMa
                                      MonitorServer::MessageRecvParma *data)
 {
     std::shared_ptr<OrderedMessageChannel> channel;
+    bool envCleaned = false;
     {
         std::lock_guard<std::mutex> lock(g_orderedChannelsMutex);
+        envCleaned = (g_cleanedEnvs.find(env) != g_cleanedEnvs.end());
         auto it = g_orderedChannels.find(env);
         if (it != g_orderedChannels.end()) {
             channel = it->second;
         }
+    }
+    if (envCleaned) {
+        delete data;
+        return OrderedPushResult::DROPPED;
     }
     if (channel == nullptr || manager == nullptr) {
         return OrderedPushResult::UNAVAILABLE;
@@ -364,10 +376,9 @@ OrderedPushResult PushOrderedMessage(napi_env env, const std::shared_ptr<EventMa
             return OrderedPushResult::DROPPED;
         }
         if (channel->queue.size() >= MAX_ORDERED_MESSAGE_QUEUE) {
-            NETSTACK_LOGE("ordered message queue overflow, drop %{public}d bytes",
-                          static_cast<int>(data->data.size()));
-            delete data;
-            return OrderedPushResult::DROPPED;
+            NETSTACK_LOGE("ordered message queue overflow, clientId=%{public}d bytes=%{public}d",
+                          data->clientID, static_cast<int>(data->data.size()));
+            return OrderedPushResult::OVERFLOW;
         }
         bool empty = channel->queue.empty();
         channel->queue.push_back({env, manager, data});
@@ -804,20 +815,62 @@ void MonitorServer::InsertEventMessage(TLSSocketServer *tlsSocketServer, int cli
         // Only message events are serialized by the ordered channel; connect/close/error still use
         // EmitByUvWithoutCheckShared, so ordering across different event types is not guaranteed.
         ptrConnection->OnMessage([this, eventManager, env](auto clientFd, auto data, auto remoteInfo) {
-            if (eventManager->HasEventListener(std::string(EVENT_MESSAGE))) {
-                auto messageRecvParma = new MessageRecvParma();
-                messageRecvParma->clientID = clientFd;
-                messageRecvParma->data = std::move(data);
-                messageRecvParma->remoteInfo_.SetAddress(remoteInfo.GetAddress());
-                messageRecvParma->remoteInfo_.SetFamilyByStr(remoteInfo.GetFamily());
-                messageRecvParma->remoteInfo_.SetPort(remoteInfo.GetPort());
-                messageRecvParma->remoteInfo_.SetSize(remoteInfo.GetSize());
-                if (PushOrderedMessage(env, eventManager, messageRecvParma) == OrderedPushResult::UNAVAILABLE) {
-                    eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_MESSAGE), messageRecvParma,
-                        EventMessageCallback);
-                }
-            }
+            EmitMessageEvent(eventManager, env, clientFd, data, remoteInfo);
         });
+    }
+}
+
+namespace {
+void DeleteMessageRecvParma(void *data)
+{
+    delete static_cast<MonitorServer::MessageRecvParma *>(data);
+}
+} // namespace
+
+void MonitorServer::EmitMessageEvent(const std::shared_ptr<EventManager> &eventManager, napi_env env,
+    const int &clientFd, std::string data, const Socket::SocketRemoteInfo &remoteInfo)
+{
+    if (!eventManager->HasEventListener(std::string(EVENT_MESSAGE))) {
+        return;
+    }
+    auto messageRecvParma = new MessageRecvParma();
+    messageRecvParma->clientID = clientFd;
+    messageRecvParma->data = std::move(data);
+    messageRecvParma->remoteInfo_.SetAddress(remoteInfo.GetAddress());
+    messageRecvParma->remoteInfo_.SetFamilyByStr(remoteInfo.GetFamily());
+    messageRecvParma->remoteInfo_.SetPort(remoteInfo.GetPort());
+    messageRecvParma->remoteInfo_.SetSize(remoteInfo.GetSize());
+    auto result = PushOrderedMessage(env, eventManager, messageRecvParma);
+    if (result == OrderedPushResult::UNAVAILABLE) {
+        eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_MESSAGE), messageRecvParma,
+            EventMessageCallback, DeleteMessageRecvParma);
+    } else if (result == OrderedPushResult::OVERFLOW) {
+        HandleOrderedQueueOverflow(eventManager, clientFd, messageRecvParma);
+    }
+}
+
+void MonitorServer::HandleOrderedQueueOverflow(const std::shared_ptr<EventManager> &eventManager, int32_t clientId,
+    MessageRecvParma *data)
+{
+    delete data;
+    eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_ERROR),
+        new std::pair<int32_t, std::string>(TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + ENOBUFS,
+            "ordered message queue overflow, connection closed"), EventErrorCallback);
+    std::shared_ptr<TLSSocketServer::Connection> connection;
+    {
+        std::shared_lock<std::shared_mutex> lock(eventManager->GetDataMutex());
+        auto *wrapper = static_cast<std::shared_ptr<TLSSocketServer::Connection> *>(eventManager->GetData());
+        if (wrapper != nullptr) {
+            connection = *wrapper;
+        }
+    }
+    if (connection == nullptr) {
+        return;
+    }
+    auto server = connection->GetOwner().lock();
+    (void)connection->Close();
+    if (server != nullptr) {
+        server->RemoveConnectByClientID(connection->GetClientID());
     }
 }
 
