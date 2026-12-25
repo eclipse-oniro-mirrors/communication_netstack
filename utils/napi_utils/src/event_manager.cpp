@@ -145,7 +145,8 @@ bool EventManager::IsSocketEverCreated()
     return socketEverCreated_.load();
 }
 
-void EventManager::EmitByUvWithoutCheckShared(const std::string &type, void *data, void (*Handler)(uv_work_t *, int))
+void EventManager::EmitByUvWithoutCheckShared(const std::string &type, void *data, void (*Handler)(uv_work_t *, int),
+                                              void (*deleter)(void *))
 {
     std::shared_lock<std::shared_mutex> lock(mutexForListenersAndEmitByUv_);
     bool foundHeader = std::find_if(listeners_.begin(), listeners_.end(),
@@ -177,9 +178,10 @@ void EventManager::EmitByUvWithoutCheckShared(const std::string &type, void *dat
     }
 
     std::for_each(listeners_.begin(), listeners_.end(),
-        [type, data, Handler, this] (const std::shared_ptr<EventListener> &listener) {
+        [type, data, Handler, deleter, this] (const std::shared_ptr<EventListener> &listener) {
             if (listener->MatchType(type) && listener->GetCallbackRef() != nullptr) {
-                auto workWrapper = new UvWorkWrapperShared(data, listener->GetEnv(), type, shared_from_this());
+                auto workWrapper = new UvWorkWrapperShared(data, listener->GetEnv(), type, shared_from_this(),
+                                                           deleter);
                 NapiUtils::CreateUvQueueWork(listener->GetEnv(), workWrapper, Handler);
             }
         });
@@ -482,8 +484,8 @@ std::shared_ptr<Socket::SocketExec::SocketConfig> EventManager::GetSocketConfig(
 }
 
 UvWorkWrapperShared::UvWorkWrapperShared(void *theData, napi_env theEnv, std::string eventType,
-                                         const std::shared_ptr<EventManager> &eventManager)
-    : data(theData), env(theEnv), type(std::move(eventType)), manager(eventManager)
+                                         const std::shared_ptr<EventManager> &eventManager, void (*dataDeleter)(void *))
+    : data(theData), deleter(dataDeleter), env(theEnv), type(std::move(eventType)), manager(eventManager)
 {
 }
 } // namespace OHOS::NetStack
