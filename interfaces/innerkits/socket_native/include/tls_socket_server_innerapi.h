@@ -381,7 +381,7 @@ public:
          */
         void OffMessage();
 
-        void CallOnMessageCallback(int32_t socketFd, std::string data,
+        void CallOnMessageCallback(int32_t socketFd, const std::string &data,
                                    const Socket::SocketRemoteInfo &remoteInfo);
 
         bool HasPendingSslData();
@@ -471,14 +471,15 @@ public:
         void DrainMessageCache();
         void DeliverPendingMessages(const std::deque<CacheInfo> &pending,
                                     const OnMessageCallback &callback, int32_t socketFd);
+        struct ConnectionState;
+        ConnectionState &GetConnectionState() const;
+        static void ReleaseConnectionState(const Connection *connection);
+        void SetSocketFd(int32_t socketFd);
         void HandleMessageCacheOverflow();
 
     private:
-        mutable std::shared_mutex sslMutex_;
         ssl_st *ssl_ = nullptr;
-        std::atomic<bool> closing_{false};
-        std::atomic<int32_t> socketFd_{-1};
-        std::atomic<int> lastSslError_{0};
+        int32_t socketFd_ = -1;
 
         TlsSocket::TLSContextServer tlsContext_;
         TlsSocket::TLSConfiguration connectionConfiguration_;
@@ -494,15 +495,8 @@ public:
         std::unique_ptr<TlsSocket::TLSContextServer> tlsContextServerPointer_ = nullptr;
 
         int32_t clientID_ = 0;
-        std::atomic<bool> isRemovedFromServer_ = false;
         OnMessageCallback onMessageCallback_;
         std::shared_ptr<DataCache> dataCache_ = std::make_shared<DataCache>();
-        std::mutex messageMutex_;
-        bool drainingMessage_ = false;
-        std::size_t cachedBytes = 0;
-        std::size_t cachedCount = 0;
-        std::atomic<bool> closeCallbackCalled_{false};
-        std::mutex callbackMutex_;
     };
 
 private:
