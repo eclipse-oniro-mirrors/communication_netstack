@@ -421,11 +421,10 @@ public:
 
         class DataCache {
         public:
-            
             CacheInfo Get()
             {
                 std::lock_guard l(mutex_);
-                CacheInfo cache = cacheDeque_.front();
+                CacheInfo cache = std::move(cacheDeque_.front());
                 cacheDeque_.pop_front();
                 return cache;
             }
@@ -433,16 +432,6 @@ public:
             {
                 std::lock_guard l(mutex_);
                 cacheDeque_.emplace_back(data);
-                std::size_t totalBytes = 0;
-                for (const auto &cache : cacheDeque_) {
-                    totalBytes += cache.data.size();
-                }
-                while (!cacheDeque_.empty() &&
-                       (cacheDeque_.size() > MAX_CACHED_MESSAGE_COUNT ||
-                        totalBytes > MAX_CACHED_MESSAGE_BYTES)) {
-                    totalBytes -= cacheDeque_.front().data.size();
-                    cacheDeque_.pop_front();
-                }
             }
             bool IsEmpty()
             {
@@ -480,6 +469,9 @@ public:
         bool SetRemoteCertRawData(X509 *peerX509);
         bool SetSharedSigalsLocked();
         void DrainMessageCache();
+        void DeliverPendingMessages(const std::deque<CacheInfo> &pending,
+                                    const OnMessageCallback &callback, int32_t socketFd);
+        void HandleMessageCacheOverflow();
 
     private:
         mutable std::shared_mutex sslMutex_;
@@ -507,6 +499,8 @@ public:
         std::shared_ptr<DataCache> dataCache_ = std::make_shared<DataCache>();
         std::mutex messageMutex_;
         bool drainingMessage_ = false;
+        std::size_t cachedBytes = 0;
+        std::size_t cachedCount = 0;
         std::atomic<bool> closeCallbackCalled_{false};
         std::mutex callbackMutex_;
     };
@@ -560,6 +554,7 @@ private:
     std::shared_ptr<Connection> GetConnectionBySlot(int index);
     int32_t GetSlotClientId(int index) const;
     void SetSlotClientId(int index, int32_t clientId);
+    void RebindSlotClientId(int index);
     int GetPollErrorCode(int fd, uint16_t revents);
     bool HandlePollError(int index);
     bool HandleClientPollEvent(int index);
