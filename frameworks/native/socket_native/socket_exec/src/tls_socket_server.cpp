@@ -644,14 +644,14 @@ void TLSSocketServer::OnConnect(const OnConnectCallback &onConnectCallback)
 
 void TLSSocketServer::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 {
-    auto &state = GetConnectionState();
-    std::lock_guard<std::mutex> lock(state.messageMutex);
+    std::lock_guard<std::mutex> lock(mutex_);
     onErrorCallback_ = onErrorCallback;
 }
 
 void TLSSocketServer::Connection::OffMessage()
 {
-    std::lock_guard<std::mutex> lock(messageMutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.messageMutex);
     onMessageCallback_ = nullptr;
 }
 
@@ -1589,6 +1589,7 @@ void TLSSocketServer::ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsLi
         return;
     }
     NETSTACK_LOGI("Server accept new client SUCCESS");
+    NETSTACK_FDSAN_EXCHANGE(connectFD, NETSTACK_FDSAN_TAG);
     std::shared_ptr<Connection> connection = std::make_shared<Connection>();
     Socket::NetAddress netAddress;
     Socket::NetAddress localAddress;
@@ -1601,7 +1602,7 @@ void TLSSocketServer::ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsLi
     connection->SetAddress(netAddress);
     if (!GetTlsConnectionLocalAddress(connectFD, localAddress)) {
         shutdown(connectFD, SHUT_RDWR);
-        NETSTACK_FDSAN_CLOSE(connectFD, 0);
+        NETSTACK_FDSAN_CLOSE(connectFD, NETSTACK_FDSAN_TAG);
         NETSTACK_LOGE("GetTlsConnectionLocalAddress");
         return;
     }
@@ -1626,7 +1627,7 @@ void TLSSocketServer::SetTlsConnectionSecureOptions(const TlsSocket::TLSConnectO
         NETSTACK_LOGE("Too many users");
         if (connection->GetSocketFd() != -1) {
             shutdown(connectFD, SHUT_RDWR);
-            NETSTACK_FDSAN_CLOSE(connectFD, 0);
+            NETSTACK_FDSAN_CLOSE(connectFD, NETSTACK_FDSAN_TAG);
         }
         CallOnErrorCallback(-1, "Too many users");
         return;
