@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -93,6 +94,33 @@ std::string MakeSSLErrorString(int error)
 
 std::mutex g_slotMutex;
 std::unordered_map<const TLSSocketServer *, std::vector<int32_t>> g_slotClientIds;
+std::unordered_map<const TLSSocketServer *, int32_t> g_nextClientIds;
+
+int32_t AllocateClientId(const TLSSocketServer *server)
+{
+    std::lock_guard<std::mutex> lock(g_slotMutex);
+    int32_t &next = g_nextClientIds[server];
+    if (next < 1 || next == std::numeric_limits<int32_t>::max()) {
+        next = 1;
+    } else {
+        next++;
+    }
+    auto &slots = g_slotClientIds[server];
+    for (int32_t attempt = 0; attempt < USER_LIMIT + 1; ++attempt) {
+        bool inUse = false;
+        for (int32_t slotId : slots) {
+            if (slotId == next) {
+                inUse = true;
+                break;
+            }
+        }
+        if (!inUse) {
+            break;
+        }
+        next = (next == std::numeric_limits<int32_t>::max()) ? 1 : next + 1;
+    }
+    return next;
+}
 #if UNITTEST
 #else
 } // namespace
@@ -132,6 +160,7 @@ TLSSocketServer::~TLSSocketServer()
     {
         std::lock_guard<std::mutex> lock(g_slotMutex);
         g_slotClientIds.erase(this);
+        g_nextClientIds.erase(this);
     }
 }
 
@@ -1256,7 +1285,7 @@ bool TLSSocketServer::RecvLoop(const std::shared_ptr<Connection> &connection, in
             connection->CallOnMessageCallback(socketFd, std::string(buffer, len), remoteInfo);
             fds_[index].events = POLLIN | POLLRDHUP | POLLERR;
             if (!connection->HasPendingSslData()) {
-                return false;
+                return connection->IsRemovedFromServer();
             }
             continue;
         }
@@ -1313,11 +1342,53 @@ void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, std::s
                                                         const Socket::SocketRemoteInfo &remoteInfo)
 {
     (void)socketFd;
+    const std::size_t messageSize = data.size();
+    bool overflow = false;
     {
         std::lock_guard<std::mutex> lock(messageMutex_);
-        dataCache_->Set({std::move(data), remoteInfo});
+        dataCache_->Set(CacheInfo{std::move(data), remoteInfo});
+        cachedCount++;
+        cachedBytes += messageSize;
+        if (cachedCount > MAX_CACHED_MESSAGE_COUNT || cachedBytes > MAX_CACHED_MESSAGE_BYTES) {
+            dataCache_->Clear();
+            cachedCount = 0;
+            cachedBytes = 0;
+            overflow = true;
+        }
+    }
+    if (overflow) {
+        HandleMessageCacheOverflow();
+        return;
     }
     DrainMessageCache();
+}
+
+void TLSSocketServer::Connection::HandleMessageCacheOverflow()
+{
+    MarkRemovedFromServer();
+    CallOnErrorCallback(TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + ENOBUFS,
+                        "message cache overflow, connection closed");
+    int32_t socketFd = GetSocketFd();
+    (void)Close();
+    CallOnCloseCallback(socketFd);
+}
+
+void TLSSocketServer::Connection::DeliverPendingMessages(const std::deque<CacheInfo> &pending,
+                                                         const OnMessageCallback &callback, int32_t socketFd)
+{
+    if (socketFd < 0) {
+        if (!pending.empty()) {
+            NETSTACK_LOGE("drop %{public}d cached messages for invalid socketFd %{public}d",
+                          static_cast<int>(pending.size()), socketFd);
+        }
+        return;
+    }
+    for (const auto &cache : pending) {
+        if (closing_.load() || IsRemovedFromServer()) {
+            break;
+        }
+        callback(socketFd, cache.data, cache.remoteInfo);
+    }
 }
 
 void TLSSocketServer::Connection::DrainMessageCache()
@@ -1329,7 +1400,6 @@ void TLSSocketServer::Connection::DrainMessageCache()
         {
             std::lock_guard<std::mutex> lock(messageMutex_);
             if (drainingMessage_ || !onMessageCallback_) {
-                // Keep messages cached until a listener registers; Set() enforces the bound.
                 return;
             }
             drainingMessage_ = true;
@@ -1340,17 +1410,16 @@ void TLSSocketServer::Connection::DrainMessageCache()
                 pending.push_back(std::move(cache));
             }
         }
-        if (socketFd >= 0) {
-            for (const auto &cache : pending) {
-                callback(socketFd, cache.data, cache.remoteInfo);
-            }
-        } else if (!pending.empty()) {
-            NETSTACK_LOGE("drop %{public}d cached messages for invalid socketFd %{public}d",
-                          static_cast<int>(pending.size()), socketFd);
-        }
+        DeliverPendingMessages(pending, callback, socketFd);
         {
             std::lock_guard<std::mutex> lock(messageMutex_);
             drainingMessage_ = false;
+            if (closing_.load() || IsRemovedFromServer()) {
+                dataCache_->Clear();
+                cachedCount = 0;
+                cachedBytes = 0;
+                return;
+            }
             if (dataCache_->IsEmpty()) {
                 return;
             }
@@ -1516,13 +1585,14 @@ bool TLSSocketServer::DropFdFromPollList(int &fd_index)
         NETSTACK_LOGI("drop listenFd from poll List, g_userCounter = %{public}d", g_userCounter.load());
     } else {
         // remove the fd_index, and insert the last index
-        fds_[fd_index].fd = fds_[g_userCounter].fd;
-        SetSlotClientId(fd_index, GetSlotClientId(g_userCounter));
-        fds_[g_userCounter].fd = -1;
-        fds_[g_userCounter].events = 0;
-        SetSlotClientId(g_userCounter, 0);
+        int tailIndex = g_userCounter.load();
+        fds_[fd_index].fd = fds_[tailIndex].fd;
+        fds_[tailIndex].fd = -1;
+        fds_[tailIndex].events = 0;
         fd_index--;
         g_userCounter--;
+        RebindSlotClientId(fd_index + 1);
+        SetSlotClientId(tailIndex, 0);
         NETSTACK_LOGI("drop clientFd from poll List, g_userCounter = %{public}d", g_userCounter.load());
     }
     for (int i = 0; i < g_userCounter + 1; ++i) {
@@ -1578,6 +1648,26 @@ std::shared_ptr<TLSSocketServer::Connection> TLSSocketServer::GetConnectionBySlo
     return connection;
 }
 
+void TLSSocketServer::RebindSlotClientId(int index)
+{
+    int fd = fds_[index].fd;
+    if (fd < 0) {
+        SetSlotClientId(index, 0);
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(connectMutex_);
+    for (const auto &item : clientIdConnections_) {
+        if (item.second == nullptr || item.second->IsRemovedFromServer()) {
+            continue;
+        }
+        if (item.second->GetSocketFd() == fd) {
+            SetSlotClientId(index, item.first);
+            return;
+        }
+    }
+    SetSlotClientId(index, 0);
+}
+
 void TLSSocketServer::NotifyRcvThdExit()
 {
     std::unique_lock<std::mutex> lock(sockRcvThdMtx_);
@@ -1612,6 +1702,9 @@ bool TLSSocketServer::HandlePollError(int index)
 {
     int fd = fds_[index].fd;
     auto connection = GetConnectionBySlot(index);
+    if (connection == nullptr) {
+        connection = GetConnectionBySocketFd(fd);
+    }
     if (connection != nullptr) {
         uint16_t revents = static_cast<uint16_t>(fds_[index].revents);
         int errCode = GetPollErrorCode(fd, revents);
@@ -1620,6 +1713,7 @@ bool TLSSocketServer::HandlePollError(int index)
                                             strerror(errCode));
         }
         connection->CallOnCloseCallback(fd);
+        (void)connection->Close();
         RemoveConnectByClientID(connection->GetClientID());
     }
     return DropFdFromPollList(index);
@@ -1663,7 +1757,7 @@ void TLSSocketServer::PollLoop(const TlsSocket::TLSConnectOptions &tlsListenOpti
         }
         for (int i = 0; i < g_userCounter + 1; ++i) {
             if (fds_[i].fd == listenSocketFd_ && (static_cast<uint16_t>(fds_[i].revents) & POLLIN)) {
-                ProcessTcpAccept(tlsListenOptions, g_userCounter + 1);
+                ProcessTcpAccept(tlsListenOptions, AllocateClientId(this));
             } else if (fds_[i].revents != 0) {
                 exitLoop = HandleClientPollEvent(i);
             }
