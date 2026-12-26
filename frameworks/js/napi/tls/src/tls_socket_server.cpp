@@ -705,15 +705,14 @@ void TLSSocketServer::OnConnect(const OnConnectCallback &onConnectCallback)
 
 void TLSSocketServer::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 {
-    auto &state = GetConnectionState();
-    std::lock_guard<std::mutex> lock(state.messageMutex);
+    std::lock_guard<std::mutex> lock(mutex_);
     onErrorCallback_ = onErrorCallback;
 }
 
 void TLSSocketServer::Connection::OffMessage()
 {
     auto &state = GetConnectionState();
-    std::lock_guard<std::mutex> lock(state.callbackMutex);
+    std::lock_guard<std::mutex> lock(state.messageMutex);
     onMessageCallback_ = nullptr;
 }
 
@@ -958,6 +957,7 @@ int TLSSocketServer::Connection::Recv(char *buffer, int maxBufferSize)
 
 bool TLSSocketServer::Connection::HasPendingSslData()
 {
+    auto &state = GetConnectionState();
     std::shared_lock<std::shared_mutex> lock(sslMutex_);
     return !state.closing && ssl_ != nullptr && SSL_pending(ssl_) > 0;
 }
