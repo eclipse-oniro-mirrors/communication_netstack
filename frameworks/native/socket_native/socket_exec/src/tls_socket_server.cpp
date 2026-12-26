@@ -105,6 +105,8 @@ int32_t AllocateClientId(const TLSSocketServer *server)
     } else {
         next++;
     }
+    // The poll list slot index is reused after a middle slot is dropped, so the client id must
+    // never be derived from the slot counter. A wrapped value is skipped when it is still in use.
     auto &slots = g_slotClientIds[server];
     for (int32_t attempt = 0; attempt < USER_LIMIT + 1; ++attempt) {
         bool inUse = false;
@@ -125,6 +127,54 @@ int32_t AllocateClientId(const TLSSocketServer *server)
 #else
 } // namespace
 #endif
+
+struct TLSSocketServer::Connection::ConnectionState {
+    std::atomic<bool> closing{false};
+    std::atomic<int> lastSslError{0};
+    std::atomic<bool> closeCallbackCalled{false};
+    std::atomic<bool> isRemovedFromServer{false};
+    std::mutex socketFdMutex;
+    std::mutex messageMutex;
+    std::mutex callbackMutex;
+    std::shared_mutex sslMutex;
+    bool drainingMessage = false;
+    std::size_t cachedBytes = 0;
+    std::size_t cachedCount = 0;
+};
+
+namespace {
+std::mutex g_connectionStateMutex;
+std::unordered_map<const TLSSocketServer::Connection *, void *> g_connectionStates;
+} // namespace
+
+TLSSocketServer::Connection::ConnectionState &TLSSocketServer::Connection::GetConnectionState() const
+{
+    std::lock_guard<std::mutex> lock(g_connectionStateMutex);
+    auto it = g_connectionStates.find(this);
+    if (it == g_connectionStates.end()) {
+        auto *state = new ConnectionState();
+        g_connectionStates.emplace(this, state);
+        return *state;
+    }
+    return *static_cast<ConnectionState *>(it->second);
+}
+
+void TLSSocketServer::Connection::ReleaseConnectionState(const Connection *connection)
+{
+    std::lock_guard<std::mutex> lock(g_connectionStateMutex);
+    auto it = g_connectionStates.find(connection);
+    if (it != g_connectionStates.end()) {
+        delete static_cast<ConnectionState *>(it->second);
+        g_connectionStates.erase(it);
+    }
+}
+
+void TLSSocketServer::Connection::SetSocketFd(int32_t socketFd)
+{
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.socketFdMutex);
+    socketFd_ = socketFd;
+}
 
 void TLSServerSendOptions::SetSocket(const int &socketFd)
 {
@@ -572,7 +622,8 @@ void TLSSocketServer::GetSignatureAlgorithms(const int socketFd,
 void TLSSocketServer::Connection::OnMessage(const OnMessageCallback &onMessageCallback)
 {
     {
-        std::lock_guard<std::mutex> lock(messageMutex_);
+        auto &state = GetConnectionState();
+        std::lock_guard<std::mutex> lock(state.messageMutex);
         onMessageCallback_ = onMessageCallback;
     }
     DrainMessageCache();
@@ -580,7 +631,8 @@ void TLSSocketServer::Connection::OnMessage(const OnMessageCallback &onMessageCa
 
 void TLSSocketServer::Connection::OnClose(const OnCloseCallback &onCloseCallback)
 {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.callbackMutex);
     onCloseCallback_ = onCloseCallback;
 }
 
@@ -592,7 +644,8 @@ void TLSSocketServer::OnConnect(const OnConnectCallback &onConnectCallback)
 
 void TLSSocketServer::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.messageMutex);
     onErrorCallback_ = onErrorCallback;
 }
 
@@ -612,19 +665,22 @@ void TLSSocketServer::OffConnect()
 
 void TLSSocketServer::Connection::OnError(const TlsSocket::OnErrorCallback &onErrorCallback)
 {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.callbackMutex);
     onErrorCallback_ = onErrorCallback;
 }
 
 void TLSSocketServer::Connection::OffClose()
 {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.callbackMutex);
     onCloseCallback_ = nullptr;
 }
 
 void TLSSocketServer::Connection::OffError()
 {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.callbackMutex);
     onErrorCallback_ = nullptr;
 }
 
@@ -632,7 +688,8 @@ void TLSSocketServer::Connection::CallOnErrorCallback(int32_t err, const std::st
 {
     TlsSocket::OnErrorCallback CallBackfunc = nullptr;
     {
-        std::lock_guard<std::mutex> lock(callbackMutex_);
+        auto &state = GetConnectionState();
+        std::lock_guard<std::mutex> lock(state.callbackMutex);
         if (onErrorCallback_) {
             CallBackfunc = onErrorCallback_;
         }
@@ -769,6 +826,7 @@ TLSSocketServer::Connection::~Connection()
 {
     NETSTACK_LOGI("TLSSocketServer ~conn");
     Close();
+    ReleaseConnectionState(this);
 }
 
 bool TLSSocketServer::Connection::TlsAcceptToHost(int sock, const TlsSocket::TLSConnectOptions &options)
@@ -787,7 +845,7 @@ bool TLSSocketServer::Connection::TlsAcceptToHost(int sock, const TlsSocket::TLS
         connectionConfiguration_.SetProtocol(protocolVec);
     }
     connectionConfiguration_.SetVerifyMode(options.GetTlsSecureOptions().GetVerifyMode());
-    socketFd_ = sock;
+    SetSocketFd(sock);
     return StartTlsAccept(options);
 }
 
@@ -802,10 +860,11 @@ void TLSSocketServer::Connection::SetTlsConfiguration(const TlsSocket::TLSConnec
 
 bool TLSSocketServer::Connection::Send(const std::string &data)
 {
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
-    if (!ssl_ || closing_) {
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
+    if (!ssl_ || state.closing) {
         NETSTACK_LOGE("ssl is null or closing");
-        lastSslError_ = SSL_ERROR_ZERO_RETURN;
+        state.lastSslError = SSL_ERROR_ZERO_RETURN;
         return false;
     }
     if (data.empty()) {
@@ -814,12 +873,12 @@ bool TLSSocketServer::Connection::Send(const std::string &data)
     }
     int len = SSL_write(ssl_, data.c_str(), data.length());
     if (len <= 0) {
-        lastSslError_ = SSL_get_error(ssl_, len);
+        state.lastSslError = SSL_get_error(ssl_, len);
         NETSTACK_LOGE("data send failed! error is %{public}d %{public}d",
-                      MakeSslErrorCode(lastSslError_), errno);
+                      MakeSslErrorCode(state.lastSslError.load()), errno);
         return false;
     }
-    lastSslError_ = SSL_ERROR_NONE;
+    state.lastSslError = SSL_ERROR_NONE;
     NETSTACK_LOGD("data Sent successfully,sent in total %{public}d bytes!", len);
     return true;
 }
@@ -828,48 +887,52 @@ int TLSSocketServer::Connection::Recv(char *buffer, int maxBufferSize)
 {
     // SSL_read is only issued by the poll thread; Send/Close take the write lock so reads and writes
     // on the same SSL object are serialized.
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
-    if (!ssl_ || closing_) {
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
+    if (!ssl_ || state.closing) {
         NETSTACK_LOGE("ssl is null or closing");
-        lastSslError_ = SSL_ERROR_ZERO_RETURN;
+        state.lastSslError = SSL_ERROR_ZERO_RETURN;
         return 0;
     }
     int ret = SSL_read(ssl_, buffer, maxBufferSize);
-    lastSslError_ = (ret <= 0) ? SSL_get_error(ssl_, ret) : SSL_ERROR_NONE;
+    state.lastSslError = (ret <= 0) ? SSL_get_error(ssl_, ret) : SSL_ERROR_NONE;
     return ret;
 }
 
 bool TLSSocketServer::Connection::HasPendingSslData()
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
-    return !closing_ && ssl_ != nullptr && SSL_pending(ssl_) > 0;
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
+    return !state.closing && ssl_ != nullptr && SSL_pending(ssl_) > 0;
 }
 
 bool TLSSocketServer::Connection::Close()
 {
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
-    if (closing_) {
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
+    if (state.closing) {
         return true;
     }
-    closing_ = true;
+    state.closing = true;
     bool ret = false;
     if (ssl_ != nullptr) {
         int result = SSL_shutdown(ssl_);
         if (result < 0) {
-            lastSslError_ = SSL_get_error(ssl_, result);
+            state.lastSslError = SSL_get_error(ssl_, result);
             NETSTACK_LOGE("Error in shutdown, error is %{public}d %{public}d",
-                          MakeSslErrorCode(lastSslError_), errno);
+                          MakeSslErrorCode(state.lastSslError.load()), errno);
         }
         SSL_free(ssl_);
         ssl_ = nullptr;
         ret = true; // ����ֵֻ���������Ƿ��ȡssl������Ϣ
     }
 
-    if (socketFd_ != -1) {
-        shutdown(socketFd_, SHUT_RDWR);
-        close(socketFd_);
-        NETSTACK_LOGI("close connection socketFd %{public}d", socketFd_.load());
-        socketFd_ = -1;
+    int32_t fd = GetSocketFd();
+    if (fd != -1) {
+        shutdown(fd, SHUT_RDWR);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
+        NETSTACK_LOGI("close connection socketFd %{public}d", fd);
+        SetSocketFd(-1);
     }
 
     if (tlsContextServerPointer_ != nullptr) {
@@ -880,7 +943,8 @@ bool TLSSocketServer::Connection::Close()
 
 bool TLSSocketServer::Connection::SetAlpnProtocols(const std::vector<std::string> &alpnProtocols)
 {
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         return false;
@@ -919,7 +983,8 @@ TlsSocket::TLSConfiguration TLSSocketServer::Connection::GetTlsConfiguration() c
 
 std::vector<std::string> TLSSocketServer::Connection::GetCipherSuite() const
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
     if (!ssl_) {
         NETSTACK_LOGE("ssl in null");
         return {};
@@ -956,7 +1021,8 @@ std::vector<std::string> TLSSocketServer::Connection::GetSignatureAlgorithms() c
 
 std::string TLSSocketServer::Connection::GetProtocol() const
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
     if (!ssl_) {
         NETSTACK_LOGE("ssl in null");
         return PROTOCOL_UNKNOW;
@@ -969,7 +1035,8 @@ std::string TLSSocketServer::Connection::GetProtocol() const
 
 bool TLSSocketServer::Connection::SetSharedSigals()
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
     return SetSharedSigalsLocked();
 }
 
@@ -1021,26 +1088,29 @@ bool TLSSocketServer::Connection::SetSharedSigalsLocked()
 
 ssl_st *TLSSocketServer::Connection::GetSSL() const
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
     return ssl_;
 }
 
 int TLSSocketServer::Connection::GetLastSslError()
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
-    if (closing_) {
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
+    if (state.closing) {
         return SSL_ERROR_ZERO_RETURN;
     }
-    return lastSslError_;
+    return state.lastSslError.load();
 }
 
 int TLSSocketServer::Connection::GetSSLError()
 {
-    std::shared_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::shared_lock<std::shared_mutex> lock(state.sslMutex);
     if (!ssl_) {
         return TlsSocket::TLS_ERR_SSL_NULL;
     }
-    return MakeSslErrorCode(lastSslError_);
+    return MakeSslErrorCode(state.lastSslError.load());
 }
 
 Socket::NetAddress TLSSocketServer::Connection::GetAddress() const
@@ -1055,6 +1125,8 @@ Socket::NetAddress TLSSocketServer::Connection::GetLocalAddress() const
 
 int TLSSocketServer::Connection::GetSocketFd() const
 {
+    auto &state = GetConnectionState();
+    std::lock_guard<std::mutex> lock(state.socketFdMutex);
     return socketFd_;
 }
 
@@ -1070,12 +1142,12 @@ int TLSSocketServer::Connection::GetClientID()
 
 void TLSSocketServer::Connection::MarkRemovedFromServer()
 {
-    isRemovedFromServer_ = true;
+    GetConnectionState().isRemovedFromServer = true;
 }
 
 bool TLSSocketServer::Connection::IsRemovedFromServer() const
 {
-    return isRemovedFromServer_.load();
+    return GetConnectionState().isRemovedFromServer.load();
 }
 
 bool TLSSocketServer::Connection::StartTlsAccept(const TlsSocket::TLSConnectOptions &options)
@@ -1093,7 +1165,8 @@ bool TLSSocketServer::Connection::StartTlsAccept(const TlsSocket::TLSConnectOpti
 
 bool TLSSocketServer::Connection::CreatTlsContext()
 {
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
     tlsContextServerPointer_ = TlsSocket::TLSContextServer::CreateConfiguration(connectionConfiguration_);
     if (!tlsContextServerPointer_) {
         NETSTACK_LOGE("failed to create tls context pointer");
@@ -1103,7 +1176,7 @@ bool TLSSocketServer::Connection::CreatTlsContext()
         NETSTACK_LOGE("failed to create ssl session");
         return false;
     }
-    SSL_set_fd(ssl_, socketFd_);
+    SSL_set_fd(ssl_, GetSocketFd());
     SSL_set_accept_state(ssl_);
     return true;
 }
@@ -1145,7 +1218,8 @@ int SSL_accept_with_retry(SSL* ssl)
 
 bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectOptions &options)
 {
-    std::unique_lock<std::shared_mutex> lock(sslMutex_);
+    auto &state = GetConnectionState();
+    std::unique_lock<std::shared_mutex> lock(state.sslMutex);
     if (!ssl_) {
         NETSTACK_LOGE("ssl is null");
         return false;
@@ -1156,8 +1230,8 @@ bool TLSSocketServer::Connection::StartShakingHands(const TlsSocket::TLSConnectO
     int result = SSL_accept(ssl_);
 #endif
     if (result == -1) {
-        lastSslError_ = SSL_get_error(ssl_, result);
-        int errorStatus = MakeSslErrorCode(lastSslError_);
+        state.lastSslError = SSL_get_error(ssl_, result);
+        int errorStatus = MakeSslErrorCode(state.lastSslError.load());
         NETSTACK_LOGE("SSL connect is error, errno is %{public}d, error info is %{public}s", errorStatus,
                       MakeSSLErrorString(errorStatus).c_str());
         return false;
@@ -1199,7 +1273,7 @@ bool TLSSocketServer::Connection::GetRemoteCertificateFromPeer(X509 *peerX509)
     }
 
     if (peerX509 == nullptr) {
-        int resErr = MakeSslErrorCode(lastSslError_);
+        int resErr = MakeSslErrorCode(GetConnectionState().lastSslError.load());
         NETSTACK_LOGE("open fail errno, errno is %{public}d, error info is %{public}s", resErr,
                       MakeSSLErrorString(resErr).c_str());
         return false;
@@ -1324,8 +1398,8 @@ bool TLSSocketServer::RecvRemoteInfo(int socketFd, int index)
 {
     auto connection = GetConnectionBySlot(index);
     if (connection == nullptr) {
-         return DropFdFromPollList(index);
-     }
+        return DropFdFromPollList(index);
+    }
     if (connection->IsRemovedFromServer()) {
         RemoveConnectByClientID(connection->GetClientID());
         return DropFdFromPollList(index);
@@ -1338,21 +1412,21 @@ bool TLSSocketServer::RecvRemoteInfo(int socketFd, int index)
     return DropFdFromPollList(index);
 }
 
-void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, std::string data,
+void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, const std::string &data,
                                                         const Socket::SocketRemoteInfo &remoteInfo)
 {
     (void)socketFd;
-    const std::size_t messageSize = data.size();
     bool overflow = false;
     {
-        std::lock_guard<std::mutex> lock(messageMutex_);
-        dataCache_->Set(CacheInfo{std::move(data), remoteInfo});
-        cachedCount++;
-        cachedBytes += messageSize;
-        if (cachedCount > MAX_CACHED_MESSAGE_COUNT || cachedBytes > MAX_CACHED_MESSAGE_BYTES) {
+        auto &state = GetConnectionState();
+        std::lock_guard<std::mutex> lock(state.messageMutex);
+        dataCache_->Set(CacheInfo{data, remoteInfo});
+        state.cachedCount++;
+        state.cachedBytes += data.size();
+        if (state.cachedCount > MAX_CACHED_MESSAGE_COUNT || state.cachedBytes > MAX_CACHED_MESSAGE_BYTES) {
             dataCache_->Clear();
-            cachedCount = 0;
-            cachedBytes = 0;
+            state.cachedCount = 0;
+            state.cachedBytes = 0;
             overflow = true;
         }
     }
@@ -1383,8 +1457,9 @@ void TLSSocketServer::Connection::DeliverPendingMessages(const std::deque<CacheI
         }
         return;
     }
+    auto &state = GetConnectionState();
     for (const auto &cache : pending) {
-        if (closing_.load() || IsRemovedFromServer()) {
+        if (state.closing.load() || IsRemovedFromServer()) {
             break;
         }
         callback(socketFd, cache.data, cache.remoteInfo);
@@ -1393,31 +1468,35 @@ void TLSSocketServer::Connection::DeliverPendingMessages(const std::deque<CacheI
 
 void TLSSocketServer::Connection::DrainMessageCache()
 {
+    auto &state = GetConnectionState();
     for (;;) {
         std::deque<CacheInfo> pending;
         OnMessageCallback callback = nullptr;
         int32_t socketFd = -1;
         {
-            std::lock_guard<std::mutex> lock(messageMutex_);
-            if (drainingMessage_ || !onMessageCallback_) {
+            std::lock_guard<std::mutex> lock(state.messageMutex);
+            if (state.drainingMessage || !onMessageCallback_) {
+                // Keep messages cached until a listener registers; Set() reports overflow instead of dropping.
                 return;
             }
-            drainingMessage_ = true;
+            state.drainingMessage = true;
             callback = onMessageCallback_;
             socketFd = GetSocketFd();
             CacheInfo cache;
             while (dataCache_->TryGet(cache)) {
+                state.cachedCount--;
+                state.cachedBytes -= cache.data.size();
                 pending.push_back(std::move(cache));
             }
         }
         DeliverPendingMessages(pending, callback, socketFd);
         {
-            std::lock_guard<std::mutex> lock(messageMutex_);
-            drainingMessage_ = false;
-            if (closing_.load() || IsRemovedFromServer()) {
+            std::lock_guard<std::mutex> lock(state.messageMutex);
+            state.drainingMessage = false;
+            if (state.closing.load() || IsRemovedFromServer()) {
                 dataCache_->Clear();
-                cachedCount = 0;
-                cachedBytes = 0;
+                state.cachedCount = 0;
+                state.cachedBytes = 0;
                 return;
             }
             if (dataCache_->IsEmpty()) {
@@ -1437,11 +1516,12 @@ void TLSSocketServer::Connection::CallOnCloseCallback(const int32_t socketFd)
 {
     OnCloseCallback CallBackfunc = nullptr;
     {
-        std::lock_guard<std::mutex> lock(callbackMutex_);
+        auto &state = GetConnectionState();
+        std::lock_guard<std::mutex> lock(state.callbackMutex);
         if (!onCloseCallback_) {
             return;
         }
-        if (closeCallbackCalled_.exchange(true)) {
+        if (state.closeCallbackCalled.exchange(true)) {
             return;
         }
         CallBackfunc = onCloseCallback_;
@@ -1591,6 +1671,8 @@ bool TLSSocketServer::DropFdFromPollList(int &fd_index)
         fds_[tailIndex].events = 0;
         fd_index--;
         g_userCounter--;
+        // The moved connection keeps its own clientId; the slot mapping is rebuilt from the
+        // connection table so it can never point at a different connection.
         RebindSlotClientId(fd_index + 1);
         SetSlotClientId(tailIndex, 0);
         NETSTACK_LOGI("drop clientFd from poll List, g_userCounter = %{public}d", g_userCounter.load());
@@ -1713,6 +1795,7 @@ bool TLSSocketServer::HandlePollError(int index)
                                             strerror(errCode));
         }
         connection->CallOnCloseCallback(fd);
+        // Release the connection resources even when the slot mapping could not resolve it.
         (void)connection->Close();
         RemoveConnectByClientID(connection->GetClientID());
     }
