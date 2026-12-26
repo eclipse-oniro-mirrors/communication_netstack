@@ -23,6 +23,7 @@
 #include "socks5.h"
 #define protected public
 #include "socks5_instance.h"
+#include "netstack_log.h"
 #undef protected
 #include "socks5_none_method.h"
 #include "socks5_passwd_method.h"
@@ -453,6 +454,7 @@ HWTEST_F(Socks5Test, UdpInstanceCloseSocketOwnsFdTest001, TestSize.Level1)
     int fds[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
     auto udpInst = std::make_shared<Socks5UdpInstance>();
+    NETSTACK_FDSAN_EXCHANGE(fds[0], NETSTACK_FDSAN_TAG);
     udpInst->socketId_ = fds[0];
     udpInst->CloseSocket();
     /* 回归点：UDP 实例的 fd 由自己 CreateSocket 创建、归自己所有，基类关闭语义必须保持 */

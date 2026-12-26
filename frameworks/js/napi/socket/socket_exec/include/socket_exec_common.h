@@ -58,8 +58,9 @@ static int MakeTcpSocket(sa_family_t family, bool needNonblock = true)
         NETSTACK_LOGE("make tcp socket failed, errno is %{public}d", errno);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     if (needNonblock && !MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return -1;
     }
     return sock;
@@ -76,8 +77,9 @@ static int MakeUdpSocket(sa_family_t family)
         NETSTACK_LOGE("make udp socket failed, errno is %{public}d", errno);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     if (!MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return -1;
     }
     return sock;
@@ -91,8 +93,9 @@ static int MakeLocalSocket(int socketType, bool needNonblock = true)
         NETSTACK_LOGE("make local socket failed, errno is %{public}d", errno);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     if (needNonblock && !MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return -1;
     }
     return sock;

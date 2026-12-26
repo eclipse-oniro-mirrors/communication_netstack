@@ -346,15 +346,16 @@ static bool LocalSocketSendEvent(LocalSocketSendContext *context)
         return false;
     }
     // LCOV_EXCL_STOP
+    NETSTACK_FDSAN_EXCHANGE(sendFd, NETSTACK_FDSAN_TAG);
     if (!PollSendData(sendFd, context->GetOptionsRef().GetBufferRef().c_str(),
                       context->GetOptionsRef().GetBufferRef().size(), nullptr, 0)) {
         int err = errno;
         NETSTACK_LOGE("send failed, socket is %{public}d, errno: %{public}d", sockFd, err);
-        close(sendFd);
+        NETSTACK_FDSAN_CLOSE(sendFd, NETSTACK_FDSAN_TAG);
         context->SetErrorCode(err);
         return false;
     }
-    close(sendFd);
+    NETSTACK_FDSAN_CLOSE(sendFd, NETSTACK_FDSAN_TAG);
     return true;
 }
 
@@ -547,11 +548,12 @@ static void LocalSocketServerRecvHandler(int connectFd, LocalSocketServerManager
         serverManager->NotifyLoopFinished();
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(recvFd, NETSTACK_FDSAN_TAG);
     int sockRecvSize = ConfirmBufferSize(recvFd);
     auto buffer = std::make_unique<char[]>(sockRecvSize);
     if (buffer == nullptr) {
         NETSTACK_LOGE("failed to malloc, connectFd: %{public}d, malloc size: %{public}d", connectFd, sockRecvSize);
-        close(recvFd);
+        NETSTACK_FDSAN_CLOSE(recvFd, NETSTACK_FDSAN_TAG);
         RecvInErrorCondition(NO_MEMORY, clientId, callback, serverManager);
         serverManager->NotifyLoopFinished();
         return;
@@ -586,7 +588,7 @@ static void LocalSocketServerRecvHandler(int connectFd, LocalSocketServerManager
             }
         }
     }
-    close(recvFd);
+    NETSTACK_FDSAN_CLOSE(recvFd, NETSTACK_FDSAN_TAG);
     serverManager->NotifyLoopFinished();
 }
 
@@ -610,30 +612,31 @@ static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventMa
             std::this_thread::sleep_for(std::chrono::milliseconds(DUP_RETRY_INTERVAL_MS));
             continue;
         }
+        NETSTACK_FDSAN_EXCHANGE(listenDupFd, NETSTACK_FDSAN_TAG);
         pollfd fds[1] = {{.fd = listenDupFd, .events = POLLIN}};
         int ret = poll(fds, num, DEFAULT_POLL_TIMEOUT_MS);
         if (ret < 0) {
             NETSTACK_LOGE("poll to accept failed, socket is %{public}d, errno: %{public}d", listenFd, errno);
             callback.OnError(errno);
-            close(listenDupFd);
+            NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
             break;
         }
         if (mgr->isServerDestruct_) {
             NETSTACK_LOGI("server object destruction, loop finished");
-            close(listenDupFd);
+            NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
             break;
         }
         if ((ret > 0) && (fds[0].revents & POLLIN)) {
             int connectFd =
                 accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
             if (connectFd < 0) {
-                close(listenDupFd);
+                NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
                 continue;
             }
             if (mgr->GetClientCounts() >= MAX_CLIENTS) {
                 NETSTACK_LOGE("local socket server max number of clients reached, sockfd: %{public}d", listenFd);
-                close(connectFd);
-                close(listenDupFd);
+                NETSTACK_FDSAN_CLOSE(connectFd, 0);
+                NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
                 continue;
             }
             SetSocketDefaultBufferSize(connectFd, mgr);
@@ -643,10 +646,10 @@ static void LocalSocketServerAccept(const std::shared_ptr<EventManager> &eventMa
                 pthread_setname_np(LOCAL_SOCKET_SERVER_HANDLE_CLIENT);
                 handlerThread.detach();
             } else {
-                close(connectFd);
+                NETSTACK_FDSAN_CLOSE(connectFd, 0);
             }
         }
-        close(listenDupFd);
+        NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
     }
 }
 
@@ -675,12 +678,12 @@ static void RecvHandler(int connectFd, const LocalSocketMessageCallback &callbac
     auto buffer = std::make_unique<char[]>(sockRecvSize);
     if (buffer == nullptr) {
         NETSTACK_LOGE("failed to malloc, connectFd: %{public}d, malloc size: %{public}d", connectFd, sockRecvSize);
-        close(recvFd);
+        NETSTACK_FDSAN_CLOSE(recvFd, NETSTACK_FDSAN_TAG);
         RecvInErrorCondition(NO_MEMORY, clientId, callback, mgr);
         return;
     }
     int32_t recvSize = recv(recvFd, buffer.get(), sockRecvSize, 0);
-    close(recvFd);
+    NETSTACK_FDSAN_CLOSE(recvFd, NETSTACK_FDSAN_TAG);
     if (recvSize == 0) {
         NETSTACK_LOGI("session closed, errno:%{public}d,fd:%{public}d,id:%{public}d", errno, connectFd, clientId);
         callback.OnCloseMessage(eventManager);
@@ -719,7 +722,7 @@ static void AcceptHandler(int fd, LocalSocketServerManager *mgr, const LocalSock
     if (clientId < 0) {
         NETSTACK_LOGE("add connect fd err, fd:%{public}d", fd);
         callback.OnError(UNKNOW_ERROR);
-        close(fd);
+        NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG);
         return;
     }
     callback.OnLocalSocketConnectionMessage(clientId, mgr);
@@ -746,7 +749,7 @@ static void AcceptHandler(int fd, LocalSocketServerManager *mgr, const LocalSock
             SetLocalSocketOptions(setupFd, mgr->extraOptions_);
         }
     }
-    close(setupFd);
+    NETSTACK_FDSAN_CLOSE(setupFd, NETSTACK_FDSAN_TAG);
 }
 
 static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, struct sockaddr_un &clientAddress,
@@ -759,8 +762,9 @@ static void AcceptNewClient(const std::shared_ptr<EventManager> &eventManager, s
         NETSTACK_LOGE("dup listen fd failed, fd: %{public}d, errno: %{public}d", listenFd, errno);
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(listenDupFd, NETSTACK_FDSAN_TAG);
     int connectFd = accept(listenDupFd, reinterpret_cast<sockaddr *>(&clientAddress), &clientAddrLength);
-    close(listenDupFd);
+    NETSTACK_FDSAN_CLOSE(listenDupFd, NETSTACK_FDSAN_TAG);
     std::thread th(AcceptHandler, connectFd, mgr, callback);
     th.detach();
 }
@@ -842,7 +846,7 @@ static void PollRecvData(int sock, const LocalSocketMessageCallback &callback)
     auto buf = std::make_unique<char[]>(bufferSize);
     if (buf == nullptr) {
         callback.OnError(NO_MEMORY);
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return;
     }
     nfds_t num = 1;
@@ -854,7 +858,7 @@ static void PollRecvData(int sock, const LocalSocketMessageCallback &callback)
         if (ret < 0) {
             NETSTACK_LOGE("poll to recv failed, socket is %{public}d, errno is %{public}d", sock, errno);
             callback.OnError(errno);
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
             return;
         } else if (ret == 0) {
             continue;
@@ -864,7 +868,7 @@ static void PollRecvData(int sock, const LocalSocketMessageCallback &callback)
             continue;
         }
         if (UpdateRecvBuffer(sock, bufferSize, buf, callback) < 0) {
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
             return;
         }
         recvLen = recv(sock, buf.get(), bufferSize, 0);
@@ -880,17 +884,17 @@ static void PollRecvData(int sock, const LocalSocketMessageCallback &callback)
                     mgr->GetSocketCloseStatus() ? callback.OnCloseMessage(nullptr) : callback.OnError(errno);
                 }
             }
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
             return;
         } else if (recvLen == 0) {
             callback.OnCloseMessage(nullptr);
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
             break;
         }
         void *data = malloc(recvLen);
         if (data == nullptr) {
             callback.OnError(NO_MEMORY);
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
             return;
         }
         if (memcpy_s(data, recvLen, buf.get(), recvLen) != EOK || !callback.OnMessage(data, recvLen)) {
@@ -975,18 +979,19 @@ bool ExecLocalSocketConnect(LocalSocketConnectContext *context)
         context->SetErrorCode(errno);
         return false;
     }
+    NETSTACK_FDSAN_EXCHANGE(ioFd, NETSTACK_FDSAN_TAG);
     SetSocketBufferSize(ioFd, SO_RCVBUF, DEFAULT_BUFFER_SIZE);
     if (strcpy_s(addr.sun_path, sizeof(addr.sun_path) - 1, context->GetSocketPath().c_str()) != 0) {
         NETSTACK_LOGE("failed to copy local socket path, sockfd: %{public}d", sockfd);
         context->SetErrorCode(UNKNOW_ERROR);
-        close(ioFd);
+        NETSTACK_FDSAN_CLOSE(ioFd, NETSTACK_FDSAN_TAG);
         return false;
     }
     NETSTACK_LOGI("local socket client fd: %{public}d", context->GetSocketFd());
     if (!NonBlockConnect(ioFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), context->GetTimeoutMs())) {
         NETSTACK_LOGE("failed to connect local socket, errno: %{public}d, %{public}s", errno, strerror(errno));
         context->SetErrorCode(errno);
-        close(ioFd);
+        NETSTACK_FDSAN_CLOSE(ioFd, NETSTACK_FDSAN_TAG);
         return false;
     }
     // LCOV_EXCL_START
@@ -1046,7 +1051,7 @@ bool ExecLocalSocketClose(LocalSocketCloseContext *context)
         if (shutdown(fd, SHUT_RDWR) != 0) {
             NETSTACK_LOGE("shutdown localsock failed, fd: %{public}d, errno: %{public}d", fd, errno);
         }
-        if (close(fd) < 0) {
+        if (NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG) < 0) {
             NETSTACK_LOGE("failed to closed localsock, fd: %{public}d, errno: %{public}d", fd, errno);
             context->SetErrorCode(errno);
             closeFailed = true;
@@ -1075,6 +1080,9 @@ bool ExecLocalSocketGetState(LocalSocketGetStateContext *context)
     SocketStateBase &state = context->GetStateRef();
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd < 0 || getsockname(dupFd, reinterpret_cast<struct sockaddr *>(&unAddr), &len) < 0) {
         NETSTACK_LOGI("local socket do not bind or socket has closed");
         state.SetIsBound(false);
@@ -1082,7 +1090,7 @@ bool ExecLocalSocketGetState(LocalSocketGetStateContext *context)
         state.SetIsBound(strlen(unAddr.sun_path) > 0);
     }
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     {
         std::shared_lock<std::shared_mutex> lock(context->GetSharedManager()->GetDataMutex());
@@ -1104,14 +1112,17 @@ bool ExecLocalSocketGetLocalAddress(LocalSocketGetLocalAddressContext *context)
     socklen_t len = sizeof(unAddr);
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd >= 0 && getsockname(dupFd, reinterpret_cast<struct sockaddr *>(&unAddr), &len) == 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
         context->SetSocketPath(unAddr.sun_path);
         return true;
     }
     int err = dupFd < 0 ? EBADF : errno;
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     NETSTACK_LOGE("local socket get socket name fail");
     context->SetNeedThrowException(true);
@@ -1134,13 +1145,16 @@ bool ExecLocalSocketSetExtraOptions(LocalSocketSetExtraOptionsContext *context)
     }
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd >= 0 && SetLocalSocketOptions(dupFd, context->GetOptionsRef())) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
         return true;
     }
     int err = dupFd < 0 ? EBADF : errno;
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     context->SetErrorCode(err);
     return false;
@@ -1178,13 +1192,16 @@ bool ExecLocalSocketGetExtraOptions(LocalSocketGetExtraOptionsContext *context)
     LocalExtraOptions &optionsRef = context->GetOptionsRef();
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd >= 0 && GetLocalSocketOptions(dupFd, optionsRef)) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
         return true;
     }
     int err = dupFd < 0 ? EBADF : errno;
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     context->SetErrorCode(err);
     return false;
@@ -1270,7 +1287,7 @@ bool ExecLocalSocketServerEnd(LocalSocketServerEndContext *context)
         return true;
     }
     // LCOV_EXCL_STOP
-    if (close(fd) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG) < 0) {
         NETSTACK_LOGE("LocalSocketServer close listen failed, fd: %{public}d, errno: %{public}d", fd, errno);
     }
     NETSTACK_LOGI("LocalSocketServer close listen success");
@@ -1287,13 +1304,16 @@ bool ExecLocalSocketServerGetState(LocalSocketServerGetStateContext *context)
     SocketStateBase &state = context->GetStateRef();
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd < 0 || getsockname(dupFd, reinterpret_cast<struct sockaddr *>(&unAddr), &len) != 0) {
         state.SetIsBound(false);
     } else {
         state.SetIsBound(true);
     }
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     auto manager = context->GetSharedManager();
     if (manager == nullptr) {
@@ -1319,14 +1339,17 @@ bool ExecLocalSocketServerGetLocalAddress(LocalSocketServerGetLocalAddressContex
     socklen_t len = sizeof(unAddr);
     int sockFd = context->GetSocketFd();
     int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+    if (dupFd >= 0) {
+        NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+    }
     if (dupFd >= 0 && getsockname(dupFd, reinterpret_cast<struct sockaddr *>(&unAddr), &len) == 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
         context->SetSocketPath(unAddr.sun_path);
         return true;
     }
     int err = dupFd < 0 ? EBADF : errno;
     if (dupFd >= 0) {
-        close(dupFd);
+        NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     }
     NETSTACK_LOGE("local socket get socket name fail");
     context->SetNeedThrowException(true);
@@ -1399,15 +1422,18 @@ bool ExecLocalSocketServerGetExtraOptions(LocalSocketServerGetExtraOptionsContex
         } else {
             int sockFd = context->GetSocketFd();
             int dupFd = sockFd >= 0 ? dup(sockFd) : -1;
+            if (dupFd >= 0) {
+                NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+            }
             if (dupFd >= 0 && GetLocalSocketOptions(dupFd, options)) {
-                close(dupFd);
+                NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
                 options.SetReceiveBufferSize(DEFAULT_BUFFER_SIZE);
                 options.SetSendBufferSize(DEFAULT_BUFFER_SIZE);
                 return true;
             }
             int err = dupFd < 0 ? EBADF : errno;
             if (dupFd >= 0) {
-                close(dupFd);
+                NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
             }
             context->SetErrorCode(err);
             return false;
@@ -1454,11 +1480,11 @@ bool ExecLocalSocketConnectionSend(LocalSocketServerSendContext *context)
                       context->GetOptionsRef().GetBufferRef().size(), nullptr, 0)) {
         int err = errno;
         NETSTACK_LOGE("localsocket connection send failed, fd: %{public}d, errno: %{public}d", acceptFd, err);
-        close(acceptFd);
+        NETSTACK_FDSAN_CLOSE(acceptFd, NETSTACK_FDSAN_TAG);
         context->SetErrorCode(err);
         return false;
     }
-    close(acceptFd);
+    NETSTACK_FDSAN_CLOSE(acceptFd, NETSTACK_FDSAN_TAG);
     return true;
 }
 
@@ -1488,7 +1514,7 @@ bool ExecLocalSocketConnectionClose(LocalSocketServerCloseContext *context)
     if (shutdown(acceptFd, SHUT_RDWR) != 0) {
         NETSTACK_LOGE("socket shutdown failed, socket is %{public}d, errno is %{public}d", acceptFd, errno);
     }
-    if (close(acceptFd) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(acceptFd, NETSTACK_FDSAN_TAG) < 0) {
         NETSTACK_LOGE("sock closed failed, socket is %{public}d, errno is %{public}d", acceptFd, errno);
     } else {
         NETSTACK_LOGI("sock %{public}d closed success", acceptFd);
@@ -1522,14 +1548,14 @@ bool ExecLocalSocketConnectionGetLocalAddress(LocalSocketServerGetLocalAddressCo
             struct sockaddr_un addr;
             socklen_t addrLen = sizeof(addr);
             if (getsockname(socketFD, reinterpret_cast<struct sockaddr *>(&addr), &addrLen) == 0) {
-                close(socketFD);
+                NETSTACK_FDSAN_CLOSE(socketFD, NETSTACK_FDSAN_TAG);
                 context->SetSocketPath(addr.sun_path);
                 return true;
             // LCOV_EXCL_START
             } else {
                 int err = errno;
                 NETSTACK_LOGE("local accept socket get socket name fail");
-                close(socketFD);
+                NETSTACK_FDSAN_CLOSE(socketFD, NETSTACK_FDSAN_TAG);
                 context->SetNeedThrowException(true);
                 context->SetErrorCode(err);
                 return false;

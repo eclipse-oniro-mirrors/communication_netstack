@@ -99,7 +99,7 @@ int LocalSocketConnection::Close()
     if (shutdown(socketFd_, SHUT_RDWR) != 0) {
         NETSTACK_LOGE("socket shutdown failed, socket is %{public}d, errno is %{public}d", socketFd_, errno);
     }
-    if (close(socketFd_) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(socketFd_, 0) < 0) {
         NETSTACK_LOGE("sock closed failed, socket is %{public}d, errno is %{public}d", socketFd_, errno);
     }
     socketFd_ = -1;
@@ -265,11 +265,11 @@ int LocalSocketServer::Close()
 
     if (listenFd_ >= 0) {
         shutdown(listenFd_, SHUT_RDWR);
-        close(listenFd_);
+        NETSTACK_FDSAN_CLOSE(listenFd_, NETSTACK_FDSAN_TAG);
         listenFd_ = -1;
     }
     if (epollFd_ >= 0) {
-        close(epollFd_);
+        NETSTACK_FDSAN_CLOSE(epollFd_, 0);
         epollFd_ = -1;
     }
 
@@ -418,12 +418,12 @@ void LocalSocketServer::WaitForEndingLoop()
 void LocalSocketServer::ReleaseListenAndEpoll()
 {
     if (listenFd_ >= 0) {
-        close(listenFd_);
+        NETSTACK_FDSAN_CLOSE(listenFd_, NETSTACK_FDSAN_TAG);
         listenFd_ = -1;
     }
 #if !defined(MAC_PLATFORM) && !defined(IOS_PLATFORM)
     if (epollFd_ >= 0) {
-        close(epollFd_);
+        NETSTACK_FDSAN_CLOSE(epollFd_, 0);
         epollFd_ = -1;
     }
 #endif
@@ -475,7 +475,7 @@ void LocalSocketServer::DoAcceptLoop()
             }
             if (static_cast<int>(connectionMap_.size()) >= MAX_CLIENTS) {
                 NETSTACK_LOGE("local socket server max number of clients reached, sockfd: %{public}d", listenFd_);
-                close(connectFd);
+                NETSTACK_FDSAN_CLOSE(connectFd, 0);
                 continue;
             }
             SetSocketDefaultBufferSize(connectFd);
@@ -498,7 +498,7 @@ void LocalSocketServer::RecvHandler(int connectFd)
     if (conn == nullptr) {
         NETSTACK_LOGE("add connect fd err, fd:%{public}d", connectFd);
         CallOnErrorCallback(SYSTEM_INTERNAL_ERROR, GetSocketErrorMessage(SYSTEM_INTERNAL_ERROR));
-        close(connectFd);
+        NETSTACK_FDSAN_CLOSE(connectFd, 0);
         return;
     }
     conn->SetSocketFd(connectFd);
@@ -575,7 +575,7 @@ void LocalSocketServer::AcceptHandler(int fd)
     }
     if (static_cast<int>(connectionMap_.size()) >= MAX_CLIENTS) {
         NETSTACK_LOGE("local socket server max number of clients reached, sockfd: %{public}d", listenFd_);
-        close(fd);
+        NETSTACK_FDSAN_CLOSE(fd, 0);
         return;
     }
     int32_t clientId = GenerateClientId();
@@ -583,7 +583,7 @@ void LocalSocketServer::AcceptHandler(int fd)
     if (conn == nullptr) {
         NETSTACK_LOGE("add connect fd err, fd:%{public}d", fd);
         CallOnErrorCallback(SYSTEM_INTERNAL_ERROR, GetSocketErrorMessage(SYSTEM_INTERNAL_ERROR));
-        close(fd);
+        NETSTACK_FDSAN_CLOSE(fd, 0);
         return;
     }
     if (RegisterEpollEvent(fd, EPOLLIN) == -1) {
@@ -608,7 +608,7 @@ void LocalSocketServer::RecvHandler(int connectFd)
     if (conn == nullptr) {
         NETSTACK_LOGI("can not found connection for fd %{public}d", connectFd);
         epoll_ctl(epollFd_, EPOLL_CTL_DEL, connectFd, nullptr);
-        close(connectFd);
+        NETSTACK_FDSAN_CLOSE(connectFd, 0);
         return;
     }
 

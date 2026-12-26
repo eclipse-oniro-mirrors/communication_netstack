@@ -102,7 +102,7 @@ TLSSocketServer::~TLSSocketServer()
 
     if (listenSocketFd_ != -1) {
         shutdown(listenSocketFd_, SHUT_RDWR);
-        close(listenSocketFd_);
+        NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
         listenSocketFd_ = -1;
     }
 }
@@ -314,7 +314,7 @@ void TLSSocketServer::Listen(const TlsSocket::TLSConnectOptions &tlsListenOption
         bindSuccess = true;
     } else {
         shutdown(listenSocketFd_, SHUT_RDWR);
-        close(listenSocketFd_);
+        NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
         listenSocketFd_ = -1;
     }
     if (pollThreadRunning_.load()) {
@@ -418,7 +418,7 @@ void TLSSocketServer::Stop(const TlsSocket::CloseCallback &callback)
         return;
     }
     if (listenSocketFd_ != -1) {
-        close(listenSocketFd_);
+        NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
         listenSocketFd_ = -1;
     }
     NETSTACK_LOGE("userCounter_ = %{public}d", userCounter_.load());
@@ -622,6 +622,7 @@ void TLSSocketServer::MakeIpSocket(sa_family_t family)
         CallOnErrorCallback(resErr, MakeErrnoString());
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     listenSocketFd_ = sock;
 }
 
@@ -789,7 +790,7 @@ bool TLSSocketServer::Connection::Close()
         NETSTACK_LOGE("ssl is null");
         if (socketFd_ != -1) {
             shutdown(socketFd_, SHUT_RDWR);
-            close(socketFd_);
+            NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         }
         socketFd_ = -1;
         return false;
@@ -803,7 +804,7 @@ bool TLSSocketServer::Connection::Close()
     ssl_ = nullptr;
     if (socketFd_ != -1) {
         shutdown(socketFd_, SHUT_RDWR);
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         NETSTACK_LOGI("close connection socketFd %{public}d", socketFd_);
         socketFd_ = -1;
     }
@@ -1330,7 +1331,7 @@ bool TLSSocketServer::GetTlsConnectionLocalAddress(int acceptSockFD, Socket::Net
     socklen_t addrLen = sizeof(addr);
     if (getsockname(acceptSockFD, (struct sockaddr *)&addr, &addrLen) < 0) {
         if (acceptSockFD > 0) {
-            close(acceptSockFD);
+            NETSTACK_FDSAN_CLOSE(acceptSockFD, NETSTACK_FDSAN_TAG);
             CallOnErrorCallback(errno, strerror(errno));
             return false;
         }
@@ -1364,6 +1365,7 @@ void TLSSocketServer::ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsLi
         return;
     }
     NETSTACK_LOGI("Server accept new client SUCCESS");
+    NETSTACK_FDSAN_EXCHANGE(connectFD, NETSTACK_FDSAN_TAG);
     std::shared_ptr<Connection> connection = std::make_shared<Connection>();
     Socket::NetAddress netAddress;
     Socket::NetAddress localAddress;
@@ -1399,7 +1401,7 @@ void TLSSocketServer::SetTlsConnectionSecureOptions(const TlsSocket::TLSConnectO
         connection->Close();
         NETSTACK_LOGE("Too many users");
         if (connection->GetSocketFd() != -1) {
-            close(connectFD);
+            NETSTACK_FDSAN_CLOSE(connectFD, NETSTACK_FDSAN_TAG);
         }
         CallOnErrorCallback(-1, "Too many users");
         return;

@@ -163,7 +163,7 @@ void ExecFinalizeClose(napi_env env, void *data)
         NETSTACK_LOGE("ExecFinalizeClose skip, fd %{public}d already detached from owner", sock);
         return;
     }
-    close(sock);
+    NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
 }
  
 void ExecFinalizeCloseCallback(napi_env env, napi_status status, void *data)
@@ -230,17 +230,20 @@ void FinalizeLocalsocketServer(napi_env, void *data, void *)
             int fd = manager->GetSocketFd();
             // 与 FinalizeLocalSocket 一致：CAS 销号成功才关闭，避免与关闭路径并发双关
             if (fd >= 0 && manager->SetSocketFdIfEqual(fd)) {
-                close(fd);
+                NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG);
             }
             // 只有listen成功，线程起来后才WaitingForEndingLoop，避免无事件产生卡死线程
             if (serverMgr->loopStarted_) {
                 serverMgr->WaitForEndingLoop();
             }
 #if !defined(MAC_PLATFORM) && !defined(IOS_PLATFORM)
-            close(serverMgr->epollFd_);
+            if (serverMgr->epollFd_ >= 0) {
+                NETSTACK_FDSAN_CLOSE(serverMgr->epollFd_, NETSTACK_FDSAN_TAG);
+                serverMgr->epollFd_ = -1;
+            }
 #endif
             if (serverMgr->stopEventFd_ >= 0) {
-                close(serverMgr->stopEventFd_);
+                NETSTACK_FDSAN_CLOSE(serverMgr->stopEventFd_, NETSTACK_FDSAN_TAG);
                 serverMgr->stopEventFd_ = -1;
             }
             delete serverMgr;
@@ -259,7 +262,7 @@ void FinalizeLocalSocket(napi_env, void *data, void *)
             if (shutdown(sockFd, SHUT_RDWR) != 0) {
                 NETSTACK_LOGE("shutdown localsock failed, fd: %{public}d, errno: %{public}d", sockFd, errno);
             }
-            if (close(sockFd) < 0) {
+            if (NETSTACK_FDSAN_CLOSE(sockFd, NETSTACK_FDSAN_TAG) < 0) {
                 NETSTACK_LOGE("close localsock failed, fd: %{public}d, errno: %{public}d", sockFd, errno);
             }
         }
@@ -323,7 +326,7 @@ static bool MakeTcpClientBindSocket(napi_env env, napi_value thisVal, BindContex
     int sock = ExecCommonUtils::MakeTcpSocket(context->address_.GetSaFamily());
     if (!SetSocket(env, thisVal, context, sock)) {
         if (sock >= 0) {
-            close(sock);
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         }
         return false;
     }
@@ -350,6 +353,9 @@ static bool MakeTcpClientConnectSocket(napi_env env, napi_value thisVal, Connect
     }
     int sock = ExecCommonUtils::MakeTcpSocket(context->options.address.GetSaFamily());
     if (!SetSocket(env, thisVal, context, sock)) {
+        if (sock >= 0) {
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
+        }
         return false;
     }
     context->SetExecOK(true);
@@ -379,7 +385,9 @@ static bool MakeTcpServerSocket(napi_env env, napi_value thisVal, TcpServerListe
         NETSTACK_LOGE("failed to set tcp server listen socket reuseaddr on, sockfd: %{public}d", sock);
     }
     if (!SetSocket(env, thisVal, context, sock)) {
-        close(sock);
+        if (sock >= 0) {
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
+        }
         return false;
     }
     context->SetExecOK(true);
@@ -402,7 +410,9 @@ static bool MakeUdpSocket(napi_env env, napi_value thisVal, BindContext *context
     }
     int sock = ExecCommonUtils::MakeUdpSocket(context->address_.GetSaFamily());
     if (!SetSocket(env, thisVal, context, sock)) {
-        close(sock);
+        if (sock >= 0) {
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
+        }
         return false;
     }
     context->SetExecOK(true);
@@ -425,6 +435,9 @@ static bool MakeMulticastUdpSocket(napi_env env, napi_value thisVal, MulticastMe
     }
     int sock = ExecCommonUtils::MakeUdpSocket(context->address_.GetSaFamily());
     if (!SetSocket(env, thisVal, context, sock)) {
+        if (sock >= 0) {
+            NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
+        }
         return false;
     }
     context->SetExecOK(true);
@@ -473,11 +486,11 @@ static bool MakeLocalSocketBind(napi_env env, napi_value thisVal, LocalSocketBin
     }
     auto pManager = new (std::nothrow) LocalSocketManager();
     if (pManager == nullptr) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return false;
     }
     if (!SetSocketManager(env, thisVal, context, pManager, sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         delete pManager;
         return false;
     }
@@ -500,11 +513,11 @@ static bool MakeLocalSocketConnect(napi_env env, napi_value thisVal, LocalSocket
     }
     auto pManager = new (std::nothrow) LocalSocketManager();
     if (pManager == nullptr) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return false;
     }
     if (!SetSocketManager(env, thisVal, context, pManager, sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         delete pManager;
         return false;
     }
@@ -527,23 +540,23 @@ static bool MakeLocalServerSocket(napi_env env, napi_value thisVal, LocalSocketS
     }
     auto pManager = new (std::nothrow) LocalSocketServerManager();
     if (pManager == nullptr) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         return false;
     }
 #if !defined(MAC_PLATFORM) && !defined(IOS_PLATFORM)
     if (pManager->StartEpoll() < 0) {
         NETSTACK_LOGE("localsocket server start epoll err, sock: %{public}d", sock);
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
         delete pManager;
         return false;
     }
 #endif
     if (!SetSocketManager(env, thisVal, context, pManager, sock)) {
 #if !defined(MAC_PLATFORM) && !defined(IOS_PLATFORM)
-        close(sock);
-        close(pManager->epollFd_);
+        NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
+        NETSTACK_FDSAN_CLOSE(pManager->epollFd_, NETSTACK_FDSAN_TAG);
         if (pManager->stopEventFd_ >= 0) {
-            close(pManager->stopEventFd_);
+            NETSTACK_FDSAN_CLOSE(pManager->stopEventFd_, NETSTACK_FDSAN_TAG);
         }
 #endif
         delete pManager;

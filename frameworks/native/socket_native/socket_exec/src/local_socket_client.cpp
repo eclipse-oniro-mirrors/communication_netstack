@@ -94,7 +94,7 @@ int32_t LocalSocket::Bind(const std::string &socketPath)
 
     if (bind(socketFd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == -1) {
         NETSTACK_LOGE("failed to bind local socket, sockfd: %{public}d, errno: %{public}d", socketFd_, errno);
-        close(socketFd_);
+        NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG);
         socketFd_ = -1;
         return ConvertSocketClientErrno(errno);
     }
@@ -160,7 +160,7 @@ int32_t LocalSocket::Close()
     }
 
     shutdown(socketFd_, SHUT_RDWR);
-    if (close(socketFd_) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG) < 0) {
         if (onErrorCallback_) {
             auto errCode = ConvertSocketClientErrno(errno);
             onErrorCallback_(errCode, GetSocketErrorMessage(errCode));
