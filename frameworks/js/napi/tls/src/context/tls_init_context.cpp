@@ -19,6 +19,7 @@
 
 #include "context_key.h"
 #include "event_manager.h"
+#include "module_template.h"
 #include "netstack_log.h"
 #include "napi_utils.h"
 
@@ -37,7 +38,9 @@ void TLSInitContext::ParseParams(napi_value *params, size_t paramsCount)
     }
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     auto napiRet = napi_unwrap(GetEnv(), params[0], reinterpret_cast<void **>(&sharedManager));
-    if (napiRet != napi_ok) {
+    if (napiRet != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            GetEnv(), params[0], ModuleTemplate::WrappedObjectType::SHARED_MANAGER)) {
         NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
         return;
     }

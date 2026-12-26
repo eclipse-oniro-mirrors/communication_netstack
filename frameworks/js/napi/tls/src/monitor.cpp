@@ -265,7 +265,9 @@ napi_value Monitor::On(napi_env env, napi_callback_info info)
     }
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager));
-    if (sharedManager == nullptr || *sharedManager == nullptr) {
+    if (!ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::SHARED_MANAGER) ||
+        sharedManager == nullptr || *sharedManager == nullptr) {
         NETSTACK_LOGE("manager is nullptr");
         return NapiUtils::GetUndefined(env);
     }
@@ -328,7 +330,9 @@ napi_value Monitor::Off(napi_env env, napi_callback_info info)
     }
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager));
-    if (sharedManager == nullptr || *sharedManager == nullptr) {
+    if (!ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::SHARED_MANAGER) ||
+        sharedManager == nullptr || *sharedManager == nullptr) {
         NETSTACK_LOGE("manager is nullptr");
         return NapiUtils::GetUndefined(env);
     }

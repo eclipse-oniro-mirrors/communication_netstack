@@ -16,6 +16,7 @@
 #ifndef COMMUNICATIONNETSTACK_REQUEST_CONTEXT_H
 #define COMMUNICATIONNETSTACK_REQUEST_CONTEXT_H
 
+#include <memory>
 #include <queue>
 #include <mutex>
 #include <map>
@@ -165,7 +166,7 @@ private:
 class HttpInterceptor;
 #endif
 
-class RequestContext final : public BaseContext {
+class RequestContext final : public BaseContext, public std::enable_shared_from_this<RequestContext> {
 public:
     friend class HttpExec;
 

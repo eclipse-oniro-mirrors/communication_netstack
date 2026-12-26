@@ -291,7 +291,10 @@ static bool SetSocket(napi_env env, napi_value thisVal, BaseContext *context, in
     }
 
     std::shared_ptr<EventManager> *sharedManager = nullptr;
-    if (napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager)) != napi_ok || sharedManager == nullptr) {
+    if (napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager)) != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::SHARED_MANAGER) ||
+        sharedManager == nullptr) {
         return false;
     }
     auto manager = *sharedManager;
@@ -457,7 +460,10 @@ static bool SetSocketManager(napi_env env, napi_value thisVal, BaseContext *cont
         return false;
     }
     std::shared_ptr<EventManager> *sharedManager = nullptr;
-    if (napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager)) != napi_ok || sharedManager == nullptr) {
+    if (napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager)) != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::SHARED_MANAGER) ||
+        sharedManager == nullptr) {
         NETSTACK_LOGE("SetSocketManager unwrap err");
         return false;
     }
@@ -1233,6 +1239,8 @@ napi_value SocketModuleExports::LocalSocketConnection::On(napi_env env, napi_cal
     }
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     if (napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager)) != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::SHARED_MANAGER) ||
         sharedManager == nullptr || *sharedManager == nullptr) {
         NETSTACK_LOGE("failed to unwrap");
         return NapiUtils::GetUndefined(env);

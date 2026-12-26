@@ -79,8 +79,10 @@ public:
         }
         auto deleter = [](Context *context) {
             context->DeleteReference();
-            delete context;
-            context = nullptr;
+            auto self = context->TakeSelfAlive();
+            if (self == nullptr) {
+                delete context;
+            }
         };
         std::unique_ptr<Context, decltype(deleter)> context(static_cast<Context *>(data), deleter);
         size_t argc = 2;
@@ -169,7 +171,10 @@ public:
         }
         auto deleter = [](Context *context) {
             context->DeleteReference();
-            delete context;
+            auto self = context->TakeSelfAlive();
+            if (self == nullptr) {
+                delete context;
+            }
         };
         std::unique_ptr<Context, decltype(deleter)> context(static_cast<Context *>(data), deleter);
         if (Callback != nullptr) {

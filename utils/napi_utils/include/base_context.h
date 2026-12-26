@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -127,6 +128,12 @@ public:
 
     void DeleteReference();
 
+    void HoldSelfAlive(const std::shared_ptr<BaseContext> &self);
+
+    void ClearSelfAlive();
+
+    std::shared_ptr<BaseContext> TakeSelfAlive();
+
     napi_async_work GetAsyncWork();
 
     virtual void ParseParams(napi_value *params, size_t paramsCount);
@@ -187,6 +194,7 @@ private:
     napi_ref callbackBak2_ = nullptr;
     napi_ref callbackBak3_ = nullptr;
     napi_ref callbackBak4_ = nullptr;
+    std::shared_ptr<BaseContext> selfAlive_;
 };
 } // namespace OHOS::NetStack
 

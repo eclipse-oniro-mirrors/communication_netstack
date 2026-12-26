@@ -205,7 +205,9 @@ napi_value TLSSocketModuleExports::ConstructTLSSocketInstance(napi_env env, napi
 
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     auto napiRet = napi_unwrap(env, result, reinterpret_cast<void **>(&sharedManager));
-    if (napiRet != napi_ok) {
+    if (napiRet != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, result, ModuleTemplate::WrappedObjectType::SHARED_MANAGER)) {
         NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
         return nullptr;
     }
