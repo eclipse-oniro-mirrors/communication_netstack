@@ -530,6 +530,48 @@ void EventErrorCallback(uv_work_t *work, int status)
     delete workWrapper;
     delete work;
 }
+
+void DeleteErrorPair(void *data)
+{
+    delete static_cast<std::pair<int32_t, std::string> *>(data);
+}
+
+void EmitErrorEvent(const std::shared_ptr<EventManager> &eventManager, int32_t errorNumber,
+                    const std::string &errorString)
+{
+    if (eventManager == nullptr || !eventManager->HasEventListener(std::string(EVENT_ERROR))) {
+        return;
+    }
+    eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_ERROR),
+        new std::pair<int32_t, std::string>(errorNumber, errorString), EventErrorCallback, DeleteErrorPair);
+}
+
+void DropPendingOrderedMessages(const std::shared_ptr<EventManager> &manager)
+{
+    if (manager == nullptr) {
+        return;
+    }
+    std::shared_ptr<OrderedMessageChannel> channel;
+    {
+        std::lock_guard<std::mutex> lock(g_orderedChannelsMutex);
+        auto it = g_orderedChannels.find(manager->GetEnv());
+        if (it != g_orderedChannels.end()) {
+            channel = it->second;
+        }
+    }
+    if (channel == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(channel->mutex);
+    for (auto it = channel->queue.begin(); it != channel->queue.end();) {
+        if (it->manager == manager) {
+            delete it->data;
+            it = channel->queue.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 } // namespace
 
 MonitorServer::MonitorServer() {}
@@ -769,8 +811,7 @@ void MonitorServer::TLSServerRegEvent(std::string event, TLSSocketServer *tlsSoc
         tlsSocketServer->OnError([this, ServerEventManager](auto errorNumber, auto errorString) {
             errorNumber_ = errorNumber;
             errorString_ = errorString;
-            ServerEventManager->EmitByUvWithoutCheckShared(std::string(EVENT_ERROR),
-                new std::pair<int32_t, std::string>(errorNumber_, errorString_), EventErrorCallback);
+            EmitErrorEvent(ServerEventManager, errorNumber_, errorString_);
         });
     }
 }
@@ -794,8 +835,7 @@ void MonitorServer::TLSConnectionRegEvent(std::string event, TLSSocketServer *tl
         auto ptrConnection = tlsSocketServer->GetConnectionByClientID(clientId);
         if (ptrConnection != nullptr) {
             ptrConnection->OnError([this, eventManager](auto errorNumber, auto errorString) {
-                eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_ERROR),
-                    new std::pair<int32_t, std::string>(errorNumber, errorString), EventErrorCallback);
+                EmitErrorEvent(eventManager, errorNumber, errorString);
             });
         }
     }
@@ -853,9 +893,8 @@ void MonitorServer::HandleOrderedQueueOverflow(const std::shared_ptr<EventManage
     MessageRecvParma *data)
 {
     delete data;
-    eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_ERROR),
-        new std::pair<int32_t, std::string>(TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + ENOBUFS,
-            "ordered message queue overflow, connection closed"), EventErrorCallback);
+    EmitErrorEvent(eventManager, TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + ENOBUFS,
+                   "ordered message queue overflow, connection closed");
     std::shared_ptr<TLSSocketServer::Connection> connection;
     {
         std::shared_lock<std::shared_mutex> lock(eventManager->GetDataMutex());
@@ -867,11 +906,14 @@ void MonitorServer::HandleOrderedQueueOverflow(const std::shared_ptr<EventManage
     if (connection == nullptr) {
         return;
     }
+    int32_t socketFd = connection->GetSocketFd();
     auto server = connection->GetOwner().lock();
     (void)connection->Close();
     if (server != nullptr) {
         server->RemoveConnectByClientID(connection->GetClientID());
     }
+    connection->CallOnCloseCallback(socketFd);
+    DropPendingOrderedMessages(eventManager);
 }
 
 void MonitorServer::TLSConnectionUnRegEvent(std::string event, TLSSocketServer *tlsSocketServer, int clientId)
