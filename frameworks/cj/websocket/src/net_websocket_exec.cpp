@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <memory>
+#include <pthread.h>
 #include <queue>
 #include <thread>
 #include <unistd.h>
@@ -100,13 +101,18 @@ public:
 
     ~WebSocketContext()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        while (!dataQueue_.empty()) {
-            if (dataQueue_.front().data != nullptr) {
-                free(dataQueue_.front().data);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!dataQueue_.empty()) {
+                if (dataQueue_.front().data != nullptr) {
+                    free(dataQueue_.front().data);
+                }
+                dataQueue_.pop();
             }
-            dataQueue_.pop();
         }
+        // Safety net: destroy any residual lws context missed by RunService
+        // and ExecConnect's failure cleanup.
+        DestroyContext();
     }
 
     bool IsClosed()
@@ -152,7 +158,9 @@ public:
     }
 
     // No wait if no service thread exists or Destroy runs on the service
-    // thread itself; ExecConnect's failure cleanup releases other waiters.
+    // thread itself (avoids a self-deadlock on mid-dispatch CJ
+    // finalization). Safe only because the CJ side does not finalize the
+    // proxy synchronously inside a websocket callback.
     void WaitForThreadExit()
     {
         std::unique_lock<std::mutex> lock(threadExitMutex_);
@@ -187,6 +195,15 @@ public:
         return data;
     }
 
+    // Service-thread startup contract: use the returned context only on the
+    // service thread, and only as the loop-local copy in RunService. context_
+    // is created before the thread spawns and is cleared solely by
+    // DestroyContext, which runs either on the service thread after the loop
+    // exits or in ExecConnect before any thread exists; Destroy only signals
+    // threadStop, wakes the loop and joins, so this naked read races with
+    // nobody. Never pass the result to lws APIs from other threads: taking
+    // mutexForLws_ here would not make it safer, because the pointer's use
+    // after return cannot be covered by the lock.
     lws_context *GetContext()
     {
         return context_;
@@ -203,43 +220,76 @@ public:
 
     void SetLws(lws *wsi)
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
+        std::lock_guard<std::mutex> lock(mutexForLws_);
         if (wsi == nullptr) {
             NETSTACK_LOGD("set wsi nullptr");
         }
         wsi_ = wsi;
     }
 
-    void TriggerWritable()
+    // App threads never touch lws state directly: mark the pending writable
+    // request and wake the service loop with lws_cancel_service (the only lws
+    // API documented as safe from another thread). The service thread issues
+    // lws_callback_on_writable itself in FlushPendingWritable. Both the flag
+    // and the cancel happen under the lock so DestroyContext can never race a
+    // cancel on a dying context. Returns false when there is no writable path
+    // yet (connection attempt still in flight).
+    bool RequestWritable()
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
-        if (wsi_ == nullptr) {
+        std::lock_guard<std::mutex> lock(mutexForLws_);
+        if (context_ == nullptr || wsi_ == nullptr) {
             NETSTACK_LOGE("wsi is nullptr, can not trigger");
+            return false;
+        }
+        writablePending_ = true;
+        lws_cancel_service(context_);
+        return true;
+    }
+
+    // Wakes the service loop from app threads (e.g. after SetThreadStop):
+    // since lws >= 3.2 the service timeout is ignored and the loop sleeps in
+    // poll until an event is queued, so threadStop alone would only be
+    // observed once the ping/hangup timers fire.
+    void RequestCancel()
+    {
+        std::lock_guard<std::mutex> lock(mutexForLws_);
+        if (context_ == nullptr) {
             return;
         }
+        lws_cancel_service(context_);
+    }
+
+    // Runs on the service thread right after lws_service returns, i.e. inside
+    // the lws single-threaded service context; lws_callback_on_writable is
+    // only ever issued here.
+    void FlushPendingWritable()
+    {
+        std::lock_guard<std::mutex> lock(mutexForLws_);
+        if (!writablePending_ || wsi_ == nullptr) {
+            return;
+        }
+        writablePending_ = false;
         lws_callback_on_writable(wsi_);
     }
 
-    // Serialized lws_service step: lws context APIs must never run concurrently.
-    int ServiceOnce()
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
-        if (context_ == nullptr) {
-            return -1;
-        }
-        return lws_service(context_, 0);
-    }
-
-    // Destroys under the lock; recursive_mutex allows same-thread re-entry.
+    // Nulls context_/wsi_ under the lock so RequestWritable/RequestCancel can
+    // never reach a dying context, then destroys outside the lock: the
+    // destroy callbacks re-enter SetLws and must not deadlock on the plain
+    // std::mutex.
     void DestroyContext()
     {
-        std::lock_guard<std::recursive_mutex> lock(mutexForLws_);
-        if (context_ == nullptr) {
-            return;
+        lws_context *context = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutexForLws_);
+            if (context_ == nullptr) {
+                return;
+            }
+            context = context_;
+            context_ = nullptr;
+            wsi_ = nullptr;
+            writablePending_ = false;
         }
-        wsi_ = nullptr;
-        lws_context_destroy(context_);
-        context_ = nullptr;
+        lws_context_destroy(context);
     }
 
     std::map<std::string, std::string> header;
@@ -261,13 +311,16 @@ private:
 
     std::mutex mutex_;
 
-    std::recursive_mutex mutexForLws_;
+    std::mutex mutexForLws_;
 
     lws_context *context_;
 
     std::queue<SendData> dataQueue_;
 
     lws *wsi_ = nullptr;
+
+    // Guarded by mutexForLws_; consumed by FlushPendingWritable.
+    bool writablePending_ = false;
 
     std::mutex threadExitMutex_;
 
@@ -402,7 +455,6 @@ bool NetWebSocketExec::CreatConnectInfo(WebSocketConnectContext *context,
     if (lws_client_connect_via_info(&connectInfo) == nullptr) {
         NETSTACK_LOGI("ExecConnect websocket connect failed");
         context->SetErrorCode(-1);
-        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
         return false;
     }
     return true;
@@ -423,7 +475,13 @@ void RunService(std::shared_ptr<WebSocketContext> webSocketContext)
         return;
     }
     while (res >= 0 && !webSocketContext->IsThreadStop()) {
-        res = webSocketContext->ServiceOnce();
+        // Same as the JS RunService: lws_service runs lock-free because since
+        // lws >= 3.2 it blocks in the internal poll and the timeout is
+        // ignored; holding mutexForLws_ here would stall app-thread
+        // send/close for whole poll periods. Cross-thread wakeups arrive via
+        // lws_cancel_service (RequestWritable/RequestCancel).
+        res = lws_service(context, 0);
+        webSocketContext->FlushPendingWritable();
     }
     webSocketContext->SetThreadStop(true);
     webSocketContext->DestroyContext();
@@ -431,6 +489,44 @@ void RunService(std::shared_ptr<WebSocketContext> webSocketContext)
     NETSTACK_LOGI("websocket run service end");
 }
 
+bool StartServiceThread(const std::shared_ptr<WebSocketContext> &webSocketContext,
+                        CJWebsocketProxy *websocketProxy,
+                        WebSocketConnectContext *context)
+{
+    // std::thread is unusable here: the gate build uses -fno-exceptions, so
+    // a failed construction would abort the process instead of throwing.
+    // The heap-owned reference is released by the service thread entry.
+    auto threadArgs = std::make_unique<std::shared_ptr<WebSocketContext>>(webSocketContext);
+    pthread_t servicePthread = 0;
+    int err = pthread_create(
+        &servicePthread, nullptr,
+        [](void* arg) -> void* {
+            auto *serviceContext = static_cast<std::shared_ptr<WebSocketContext> *>(arg);
+            RunService(*serviceContext);
+            delete serviceContext;
+            return nullptr;
+        },
+        threadArgs.get());
+    if (err != 0) {
+        NETSTACK_LOGE("websocket service thread create failed: %{public}d", err);
+        webSocketContext->DestroyContext();
+        websocketProxy->SetWebSocketContext(nullptr);
+        // Report after the cleanup (same as the connect failure path): the
+        // FFI result ignores ExecConnect's return, so CJ needs this event.
+        webSocketContext->NotifyThreadExit();
+        context->SetErrorCode(-1);
+        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
+        return false;
+    }
+    threadArgs.release();
+#if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
+    pthread_setname_np(WEBSOCKET_CLIENT_THREAD_RUN);
+#else
+    pthread_setname_np(servicePthread, WEBSOCKET_CLIENT_THREAD_RUN);
+#endif
+    pthread_detach(servicePthread);
+    return true;
+}
 
 bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
 {
@@ -473,17 +569,12 @@ bool NetWebSocketExec::ExecConnect(WebSocketConnectContext *context)
         websocketProxy->SetWebSocketContext(nullptr);
         // No service thread here: release a Destroy waiting on threadExited_.
         webSocketContext->NotifyThreadExit();
+        // Report after the cleanup: a proxy finalized inside the callback
+        // re-enters Destroy safely (context detached, threadExited_ set).
+        OnConnectError(websocketProxy, COMMON_ERROR_CODE, 0);
         return false;
     }
-    std::thread serviceThread(RunService, webSocketContext);
-
-#if defined(MAC_PLATFORM) || defined(IOS_PLATFORM)
-    pthread_setname_np(WEBSOCKET_CLIENT_THREAD_RUN);
-#else
-    pthread_setname_np(serviceThread.native_handle(), WEBSOCKET_CLIENT_THREAD_RUN);
-#endif
-    serviceThread.detach();
-    return true;
+    return StartServiceThread(webSocketContext, websocketProxy, context);
 }
 
 bool NetWebSocketExec::ExecSend(WebSocketSendContext *context)
@@ -512,7 +603,7 @@ bool NetWebSocketExec::ExecSend(WebSocketSendContext *context)
     }
     webSocketContext->Push(context->data, context->length, context->protocol);
     context->data = nullptr;
-    webSocketContext->TriggerWritable();
+    webSocketContext->RequestWritable();
     NETSTACK_LOGD("lws ts send success");
     return true;
 }
@@ -539,16 +630,24 @@ bool NetWebSocketExec::ExecClose(WebSocketCloseContext *context)
         return false;
     }
 
-    if (webSocketContext->IsClosed() || webSocketContext->IsThreadStop()) {
-        NETSTACK_LOGE("session has been closed or stopped");
+    if (webSocketContext->IsClosed()) {
+        NETSTACK_LOGE("connection has been closed");
         return false;
     }
     webSocketContext->Close(static_cast<lws_close_status>(context->code), context->reason);
-    webSocketContext->TriggerWritable();
+    if (!webSocketContext->RequestWritable()) {
+        // Connection attempt still in flight (no wsi yet): no writable
+        // callback will run, so stop and wake the loop to abort the attempt.
+        webSocketContext->SetThreadStop(true);
+        webSocketContext->RequestCancel();
+    }
     NETSTACK_LOGI("ExecClose OK");
     return true;
 }
 
+// Called from ~CJWebsocketProxy on the thread dropping the last CJ
+// reference; on the service thread the wait below early-returns (see
+// WaitForThreadExit).
 void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
 {
     if (websocketProxy == nullptr) {
@@ -560,7 +659,9 @@ void NetWebSocketExec::Destroy(CJWebsocketProxy *websocketProxy)
     }
     webSocketContext->SetThreadStop(true);
     webSocketContext->Close(LWS_CLOSE_STATUS_NORMAL, "");
-    // No TriggerWritable here: lws APIs must not run concurrently with destroy.
+    // Wake the service loop so threadStop is observed promptly instead of
+    // waiting for the ping/hangup timers; skipped once the context is gone.
+    webSocketContext->RequestCancel();
     webSocketContext->WaitForThreadExit();
     // The service thread never touches the proxy, so detach here after exit.
     websocketProxy->SetWebSocketContext(nullptr);
