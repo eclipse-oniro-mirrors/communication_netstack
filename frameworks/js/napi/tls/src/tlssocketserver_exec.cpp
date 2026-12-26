@@ -361,10 +361,11 @@ bool TLSSocketServerExec::ExecSend(TLSServerSendContext *context)
         return false;
     }
     if (connection->IsRemovedFromServer()) {
-        // Keep the historical contract: send on an already removed connection is a no-op success.
-        // XTS TlsSocketServerClose 0300/0400 assert this after the peer or server side has closed.
+        // Keep the historical contract: send on an already removed connection resolves successfully
+        // (XTS TlsSocketServerClose 0300/0400 assert this), while the error event reports EINVAL
+        // consistently with TLSSocketServer::Send.
         NETSTACK_LOGE("socket = %{public}d The connection has been disconnected", context->clientId_);
-        tlsSocketServer->ReportError(TlsSocket::TLS_ERR_SSL_NULL, "The send failed with no corresponding socketFd");
+        tlsSocketServer->ReportError(TlsSocket::TLS_ERR_SYS_EINVAL, "The send failed with no corresponding socketFd");
         return context->errorNumber_ == TlsSocket::TlsSocketError::TLSSOCKET_SUCCESS;
     }
     if (!connection->Send(context->m_sendData)) {
