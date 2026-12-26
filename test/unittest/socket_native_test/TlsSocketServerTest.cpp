@@ -649,7 +649,7 @@ HWTEST_F(TlsSocketServerTest, ServerClose001, TestSize.Level2)
 
 HWTEST_F(TlsSocketServerTest, ConnectionCloseIdempotent001, TestSize.Level2)
 {
-    // ssl_ 为空：首次 Close 返回 false，但已置位 closing_，再次 Close 视为“已关闭”返回 true。
+    // ssl_ 为空：首次 Close 返回 false，但连接已进入关闭态，再次 Close 视为“已关闭”返回 true。
     auto noSslConnection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(noSslConnection, nullptr);
     EXPECT_FALSE(noSslConnection->Close());
@@ -711,13 +711,13 @@ HWTEST_F(TlsSocketServerTest, RemoveConnectByClientID001, TestSize.Level2)
 HWTEST_F(TlsSocketServerTest, ConnectionRecvClosing001, TestSize.Level2)
 {
     char buffer[8] = {0};
-    // ssl_ 为空：Recv 返回 0，并置 lastSslError_ 为 SSL_ERROR_ZERO_RETURN。
+    // ssl_ 为空：Recv 返回 0，GetLastSslError 报告 SSL_ERROR_ZERO_RETURN。
     auto connection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(connection, nullptr);
     EXPECT_EQ(connection->Recv(buffer, sizeof(buffer)), 0);
     EXPECT_EQ(connection->GetLastSslError(), SSL_ERROR_ZERO_RETURN);
 
-    // // 通过公开 Close() 进入关闭态后 Recv 返回 0，GetLastSslError 报告 SSL_ERROR_ZERO_RETURN。
+    // 通过公开 Close() 进入关闭态后 Recv 返回 0，GetLastSslError 报告 SSL_ERROR_ZERO_RETURN。
     auto closingConnection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(closingConnection, nullptr);
     EXPECT_FALSE(closingConnection->Close());
@@ -792,8 +792,8 @@ HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnFailure001, T
  
     int32_t callbackCode = 0;
     tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
-    EXPECT_EQ(callbackCode, TlsSocket::TLS_ERR_SSL_NULL);
 
+    EXPECT_EQ(callbackCode, TlsSocket::TLS_ERR_SSL_NULL);
     EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
     EXPECT_TRUE(connection->IsRemovedFromServer());
     EXPECT_EQ(closeCallbackCount, 1);
@@ -887,6 +887,7 @@ HWTEST_F(TlsSocketServerTest, PollErrorReclaimRemoveConnect001, TestSize.Level2)
 
     tlsSocketServer->RemoveConnect(socketFd);
 
+    EXPECT_EQ(tlsSocketServer->GetConnectionBySocketFd(socketFd), nullptr);
     EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
     EXPECT_TRUE(connection->IsRemovedFromServer());
     // The removed connection is only held by this test: resetting it runs ~Connection(), whose
