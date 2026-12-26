@@ -202,7 +202,7 @@ TLSSocketServer::~TLSSocketServer()
 
     if (listenSocketFd_ != -1) {
         shutdown(listenSocketFd_, SHUT_RDWR);
-        close(listenSocketFd_);
+        NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
         listenSocketFd_ = -1;
     }
     WaitForRcvThdExit();
@@ -235,7 +235,7 @@ void TLSSocketServer::Listen(const TlsSocket::TLSConnectOptions &tlsListenOption
         ExecAccept(tlsListenOptions, callback);
     } else {
         shutdown(listenSocketFd_, SHUT_RDWR);
-        close(listenSocketFd_);
+        NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
         listenSocketFd_ = -1;
     }
     if (isRunning_) {
@@ -404,7 +404,7 @@ void TLSSocketServer::Stop(const TlsSocket::CloseCallback &callback)
         callback(PERMISSION_DENIED_CODE);
         return;
     }
-    close(listenSocketFd_);
+    NETSTACK_FDSAN_CLOSE(listenSocketFd_, NETSTACK_FDSAN_TAG);
     listenSocketFd_ = -1;
     NETSTACK_LOGE("g_userCounter = %{public}d", g_userCounter.load());
     callback(TlsSocket::TLSSOCKET_SUCCESS);
@@ -719,6 +719,7 @@ void TLSSocketServer::MakeIpSocket(sa_family_t family)
         CallOnErrorCallback(resErr, MakeErrnoString());
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     listenSocketFd_ = sock;
 }
 
@@ -1600,7 +1601,7 @@ void TLSSocketServer::ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsLi
     connection->SetAddress(netAddress);
     if (!GetTlsConnectionLocalAddress(connectFD, localAddress)) {
         shutdown(connectFD, SHUT_RDWR);
-        close(connectFD);
+        NETSTACK_FDSAN_CLOSE(connectFD, 0);
         NETSTACK_LOGE("GetTlsConnectionLocalAddress");
         return;
     }
@@ -1625,7 +1626,7 @@ void TLSSocketServer::SetTlsConnectionSecureOptions(const TlsSocket::TLSConnectO
         NETSTACK_LOGE("Too many users");
         if (connection->GetSocketFd() != -1) {
             shutdown(connectFD, SHUT_RDWR);
-            close(connectFD);
+            NETSTACK_FDSAN_CLOSE(connectFD, 0);
         }
         CallOnErrorCallback(-1, "Too many users");
         return;

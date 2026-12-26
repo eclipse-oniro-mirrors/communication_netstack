@@ -269,6 +269,12 @@ impl<C: RequestCallback> Request<C> {
         self
     }
 
+    /// Enable certificate revocation checks. Disabled by default.
+    pub fn enable_cert_revocation_check(&mut self, enable: bool) -> &mut Self {
+        self.inner.pin_mut().SetEnableCertRevocationCheck(enable);
+        self
+    }
+
     /// Set a reuse connections flag for the request.
     pub fn reuse_connections(&mut self, reuse_connections: bool) -> &mut Self {
         self.inner.pin_mut().SetReuseConnections(reuse_connections);

@@ -164,7 +164,7 @@ void Socks5Instance::CloseSocket()
 {
     if (socketId_ != SOCKS5_INVALID_SOCKET_FD) {
         NETSTACK_LOGI("socks5 instance close socket:%{public}d", socketId_);
-        static_cast<void>(::close(socketId_));
+        static_cast<void>(NETSTACK_FDSAN_CLOSE(socketId_, NETSTACK_FDSAN_TAG));
         socketId_ = SOCKS5_INVALID_SOCKET_FD;
     }
 }

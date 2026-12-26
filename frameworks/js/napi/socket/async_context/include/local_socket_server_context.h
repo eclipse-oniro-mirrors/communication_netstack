@@ -29,6 +29,7 @@
 
 #include "base_context.h"
 #include "event_list.h"
+#include "netstack_log.h"
 #include "local_socket_context.h"
 #include "napi/native_api.h"
 #include "nocopyable.h"
@@ -73,6 +74,12 @@ struct LocalSocketServerManager {
     {
         epollFd_ = epoll_create1(0);
         stopEventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (epollFd_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(epollFd_, NETSTACK_FDSAN_TAG);
+        }
+        if (stopEventFd_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(stopEventFd_, NETSTACK_FDSAN_TAG);
+        }
         return epollFd_;
     }
     void NotifyStopEvent()
@@ -139,6 +146,9 @@ struct LocalSocketServerManager {
     int AddAccept(int accpetFd)
     {
         std::lock_guard<std::mutex> lock(clientMutex_);
+        if (accpetFd >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(accpetFd, NETSTACK_FDSAN_TAG);
+        }
         auto res = acceptFds_.emplace(++clientId_, accpetFd);
         return res.second ? clientId_ : -1;
     }
@@ -173,7 +183,7 @@ struct LocalSocketServerManager {
 #if !defined(MAC_PLATFORM) && !defined(IOS_PLATFORM)
                 UnregisterEpollEvent(fd);
 #endif
-                close(fd);
+                NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG);
             }
         }
     }
@@ -183,7 +193,7 @@ struct LocalSocketServerManager {
     {
         int fd = TakeAndDetachAccept(clientId);
         if (fd >= 0) {
-            close(fd);
+            NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG);
         }
     }
     int GetAcceptFd(int clientId)
@@ -198,7 +208,11 @@ struct LocalSocketServerManager {
     {
         std::lock_guard<std::mutex> lock(clientMutex_);
         if (auto ite = acceptFds_.find(clientId); ite != acceptFds_.end()) {
-            return dup(ite->second);
+            int dupFd = dup(ite->second);
+            if (dupFd >= 0) {
+                NETSTACK_FDSAN_EXCHANGE(dupFd, NETSTACK_FDSAN_TAG);
+            }
+            return dupFd;
         }
         return -1;
     }

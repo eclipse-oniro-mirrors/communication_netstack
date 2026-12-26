@@ -53,7 +53,7 @@ public:
     Socket::NetAddress GetProxyBindAddress() const;
     int GetSocketId() const;
     bool ConnectProxy();
-    void CloseSocket();
+    virtual void CloseSocket();
 
 protected:
     bool RequestMethod(const std::vector<Socks5MethodType> &methods);
@@ -80,7 +80,8 @@ public:
     explicit Socks5TcpInstance(int32_t socketId);
     ~Socks5TcpInstance() = default;
 
-    bool Connect();
+    bool Connect() override;
+    void CloseSocket() override;
 };
 
 class Socks5UdpInstance final : public Socks5Instance, std::enable_shared_from_this<Socks5UdpInstance> {
@@ -107,7 +108,8 @@ public:
     explicit Socks5TlsInstance(int32_t socketId);
     ~Socks5TlsInstance() = default;
 
-    bool Connect();
+    bool Connect() override;
+    void CloseSocket() override;
 };
 } // Socks5
 } // NetStack

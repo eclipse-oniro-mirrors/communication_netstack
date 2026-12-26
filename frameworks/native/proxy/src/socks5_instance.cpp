@@ -159,7 +159,17 @@ void Socks5Instance::CloseSocket()
 {
     if (socketId_ != SOCKS5_INVALID_SOCKET_FD) {
         NETSTACK_LOGI("socks5 instance close socket:%{public}d", socketId_);
-        static_cast<void>(::close(socketId_));
+        static_cast<void>(NETSTACK_FDSAN_CLOSE(socketId_, NETSTACK_FDSAN_TAG));
+        socketId_ = SOCKS5_INVALID_SOCKET_FD;
+    }
+}
+
+/* TCP 实例只解除对 fd 的使用权，不关闭：socketId_ 借自 TCPSocket/EventManager，
+ * 若在此 close，属主后续关闭同一 fd 会触发 fdsan 双关；fd 生命周期统一由属主回收。 */
+void Socks5TcpInstance::CloseSocket()
+{
+    if (socketId_ != SOCKS5_INVALID_SOCKET_FD) {
+        NETSTACK_LOGI("socks5 tcp instance disown socket:%{public}d", socketId_);
         socketId_ = SOCKS5_INVALID_SOCKET_FD;
     }
 }
@@ -376,6 +386,15 @@ std::string Socks5UdpInstance::GetHeader()
 Socks5TlsInstance::Socks5TlsInstance(int32_t socketId)
 {
     socketId_ = socketId;
+}
+
+/* TLS 实例同 TCP：socketId_ 借自 TLS socket 属主，只解绑不关闭。 */
+void Socks5TlsInstance::CloseSocket()
+{
+    if (socketId_ != SOCKS5_INVALID_SOCKET_FD) {
+        NETSTACK_LOGI("socks5 tls instance disown socket:%{public}d", socketId_);
+        socketId_ = SOCKS5_INVALID_SOCKET_FD;
+    }
 }
 
 bool Socks5TlsInstance::Connect()

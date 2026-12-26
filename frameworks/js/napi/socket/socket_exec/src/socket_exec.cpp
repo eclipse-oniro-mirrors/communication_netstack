@@ -177,7 +177,7 @@ void TcpServerConnectionFinalize(napi_env, void *data, void *)
             if (clientIter->second != -1) {
                 NETSTACK_LOGI("close connection socketFd %{public}d", clientIter->second);
                 shutdown(clientIter->second, SHUT_RDWR);
-                close(clientIter->second);
+                NETSTACK_FDSAN_CLOSE(clientIter->second, NETSTACK_FDSAN_TAG);
                 clientIter->second = -1;
             }
         }
@@ -1419,7 +1419,7 @@ bool ExecClose(CloseContext *context)
         context->SetErrorCode(UNKNOW_ERROR);
         return false;
     }
-    int ret = close(sockfd);
+    int ret = NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(sockfd);
     if (ret < 0) {
         NETSTACK_LOGE("sock closed failed , socket is %{public}d, errno is %{public}d", sockfd, errno);
         context->SetErrorCode(UNKNOW_ERROR);
@@ -1862,7 +1862,7 @@ bool ExecUdpDropMembership(MulticastMembershipContext *context)
         }
     }
 
-    if (close(sockFd) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(sockFd, NETSTACK_FDSAN_TAG) < 0) {
         NETSTACK_LOGE("sock closed failed , socket is %{public}d, errno is %{public}d", sockFd, errno);
         context->SetErrorCode(errno);
         return false;
@@ -2313,7 +2313,7 @@ static void RemoveClientConnection(int32_t clientId, TcpServerCloseContext *cont
                 std::unique_lock<std::shared_mutex> lock(manager->GetDataMutex());
                 NETSTACK_LOGI("connectFD: %{public}d, not close should close", it->second);
                 shutdown(it->second, SHUT_RDWR);
-                close(it->second);
+                NETSTACK_FDSAN_CLOSE(it->second, NETSTACK_FDSAN_TAG);
                 context->SetSocketFd(-1);
             }
 
@@ -2333,7 +2333,7 @@ static void RemoveClientConnection(int32_t clientId)
             if (!IsClientFdClosed(it->second)) {
                 NETSTACK_LOGI("connectFD: %{public}d, not close should close", it->second);
                 shutdown(it->second, SHUT_RDWR);
-                close(it->second);
+                NETSTACK_FDSAN_CLOSE(it->second, NETSTACK_FDSAN_TAG);
             }
 
             g_clientFDs.erase(it->first);
@@ -2512,7 +2512,7 @@ static void ClientHandler(int32_t sock, int32_t clientId, TcpMessageCallback cal
             if (iter != g_clientFDs.end()) {
                 if (!IsClientFdClosed(iter->second)) {
                     shutdown(iter->second, SHUT_RDWR);
-                    close(iter->second);
+                    NETSTACK_FDSAN_CLOSE(iter->second, NETSTACK_FDSAN_TAG);
                 }
                 g_clientFDs.erase(iter);
             }
@@ -2539,7 +2539,7 @@ static void CloseListenSocketOnError(int sock, const TcpMessageCallback &callbac
     if (config != nullptr) {
         config->RemoveServerSocket(sock);
     }
-    close(sock);
+    NETSTACK_FDSAN_CLOSE(sock, NETSTACK_FDSAN_TAG);
 }
 
 static void AcceptRecvData(int sock, sockaddr *addr, socklen_t addrLen, TcpMessageCallback callback)
@@ -2559,12 +2559,13 @@ static void AcceptRecvData(int sock, sockaddr *addr, socklen_t addrLen, TcpMessa
                           errno);
             continue;
         }
+        NETSTACK_FDSAN_EXCHANGE(connectFD, NETSTACK_FDSAN_TAG);
         int clientId;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_clientFDs.size() >= MAX_CLIENTS) {
                 NETSTACK_LOGE("Maximum number of clients reached, connection rejected");
-                close(connectFD);
+                NETSTACK_FDSAN_CLOSE(connectFD, NETSTACK_FDSAN_TAG);
                 continue;
             }
             NETSTACK_LOGI("Server accept new client, fd= %{public}d clientfd= %{public}d", sock, connectFD);
@@ -2576,7 +2577,7 @@ static void AcceptRecvData(int sock, sockaddr *addr, socklen_t addrLen, TcpMessa
         auto config = GetSharedConfig(callback.GetEventManager());
         if (config == nullptr) {
             NETSTACK_LOGE("config is nullptr, cleaning up connectFD=%{public}d and breaking", connectFD);
-            close(connectFD);
+            NETSTACK_FDSAN_CLOSE(connectFD, NETSTACK_FDSAN_TAG);
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 g_clientFDs.erase(clientId);
@@ -2646,7 +2647,7 @@ bool CloseSocketIfOwner(const std::shared_ptr<EventManager> &manager, int fd)
     if (!manager->SetSocketFdIfEqual(fd)) {
         return false;
     }
-    if (close(fd) < 0) {
+    if (NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG) < 0) {
         NETSTACK_LOGE("close fd %{public}d failed, errno %{public}d", fd, errno);
         return false;
     }

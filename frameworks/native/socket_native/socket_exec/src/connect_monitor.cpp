@@ -49,10 +49,10 @@ ConnectMonitor::~ConnectMonitor()
         thread_.join();
     }
     if (eventFd_ >= 0) {
-        close(eventFd_);
+        NETSTACK_FDSAN_CLOSE(eventFd_, 0);
     }
     if (epollFd_ >= 0) {
-        close(epollFd_);
+        NETSTACK_FDSAN_CLOSE(epollFd_, 0);
     }
 }
 

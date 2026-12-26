@@ -34,6 +34,9 @@
 #include "netstack_log.h"
 #include "netstack_common_utils.h"
 #include "cJSON.h"
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+#include "http_cert_revocation.h"
+#endif
 
 #define private public
 #include "http_client_task.h"
@@ -4287,6 +4290,144 @@ HWTEST_F(HttpClientTaskTest, GetNetStatusTest003, TestSize.Level1)
     EXPECT_TRUE(cellularNetworks.empty());
 }
 
+#endif
+
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+HWTEST_F(HttpClientTaskTest, CertRevocationPolicyTest001, TestSize.Level1)
+{
+    HttpClientRequest request;
+    request.SetURL("https://localhost/");
+    request.SetUsingCache(false);
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    EXPECT_FALSE(task->ShouldCheckCertRevocation());
+    task->request_.SetEnableCertRevocationCheck(true);
+    EXPECT_TRUE(task->ShouldCheckCertRevocation());
+    task->request_.SetCanSkipCertVerifyFlag(true);
+    EXPECT_FALSE(task->ShouldCheckCertRevocation());
+    task->request_.SetCanSkipCertVerifyFlag(false);
+    task->request_.SetValidationCallback(
+        [](const std::vector<std::string> &, const std::string &, const std::string &) { return true; });
+    EXPECT_FALSE(task->ShouldCheckCertRevocation());
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationOptionsTest001, TestSize.Level1)
+{
+    HttpClientRequest request;
+    request.SetURL("https://localhost/");
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    // Disabled requests do not touch either curl option, even with no handle.
+    EXPECT_TRUE(task->SetCertRevocationOptions(nullptr));
+    task->request_.SetEnableCertRevocationCheck(true);
+    EXPECT_TRUE(task->SetCertRevocationOptions(task->GetCurlHandle()));
+    EXPECT_FALSE(task->SetCertRevocationOptions(nullptr));
+    EXPECT_NE(task->GetError().GetErrorCode(), HttpErrorCode::HTTP_NONE_ERR);
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationCallbackTest001, TestSize.Level1)
+{
+    std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> ctx(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    ASSERT_NE(ctx, nullptr);
+    // A null context must fail closed even if preverifyOk is success.
+    EXPECT_EQ(HttpClientTask::CertRevocationVerifyCallback(1, nullptr), 0);
+    X509_STORE_CTX_set_error_depth(ctx.get(), 1);
+    EXPECT_EQ(HttpClientTask::CertRevocationVerifyCallback(1, ctx.get()), 1);
+    X509_STORE_CTX_set_error_depth(ctx.get(), 0);
+    EXPECT_EQ(HttpClientTask::CertRevocationVerifyCallback(0, ctx.get()), 0);
+    // No verified chain is an undetermined status and must fail closed.
+    EXPECT_EQ(HttpClientTask::CertRevocationVerifyCallback(1, ctx.get()), 0);
+    EXPECT_EQ(X509_STORE_CTX_get_error(ctx.get()), X509_V_ERR_APPLICATION_VERIFICATION);
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationResultMappingTest001, TestSize.Level1)
+{
+    using namespace OHOS::NetStack::HttpCertRevocation;
+    std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> ctx(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(ApplyRevocationResult(1, ctx.get(),
+        +[](STACK_OF(X509) *, X509 *) { return REVOCATION_REVOKED; }), 0);
+    EXPECT_EQ(X509_STORE_CTX_get_error(ctx.get()), X509_V_ERR_CERT_REVOKED);
+    EXPECT_EQ(ApplyRevocationResult(1, ctx.get(),
+        +[](STACK_OF(X509) *, X509 *) { return REVOCATION_FAILED; }), 0);
+    EXPECT_EQ(X509_STORE_CTX_get_error(ctx.get()), X509_V_ERR_APPLICATION_VERIFICATION);
+    X509_STORE_CTX_set_error(ctx.get(), X509_V_OK);
+    EXPECT_EQ(ApplyRevocationResult(1, ctx.get(),
+        +[](STACK_OF(X509) *, X509 *) { return REVOCATION_OK; }), 1);
+    EXPECT_EQ(X509_STORE_CTX_get_error(ctx.get()), X509_V_OK);
+    EXPECT_EQ(ApplyRevocationResult(0, ctx.get(),
+        +[](STACK_OF(X509) *, X509 *) { ADD_FAILURE(); return REVOCATION_OK; }), 0);
+}
+
+#if defined(HTTP_MULTIPATH_CERT_ENABLE) && !defined(WINDOWS_PLATFORM)
+HWTEST_F(HttpClientTaskTest, CertRevocationTlsUnknownTest001, TestSize.Level1)
+{
+    HttpTlsTestServer server;
+    ASSERT_TRUE(server.Start());
+    HttpClientRequest request;
+    request.SetURL(BuildLocalTlsUrl(server.GetPort()));
+    request.SetCaData(server.GetRootCertPem());
+    request.SetEnableCertRevocationCheck(true);
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_PROXY, ""), CURLE_OK);
+    // Isolate revocation from hostname verification for the generated test certificate.
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_SSL_VERIFYHOST, 0L), CURLE_OK);
+    // Locally generated certificates carry no OCSP/CRL material.
+    EXPECT_EQ(curl_easy_perform(task->GetCurlHandle()), CURLE_PEER_FAILED_VERIFICATION);
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationTlsSkipTest001, TestSize.Level1)
+{
+    HttpTlsTestServer server;
+    ASSERT_TRUE(server.Start());
+    HttpClientRequest request;
+    request.SetURL(BuildLocalTlsUrl(server.GetPort()));
+    request.SetEnableCertRevocationCheck(true);
+    request.SetCanSkipCertVerifyFlag(true);
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_PROXY, ""), CURLE_OK);
+    EXPECT_EQ(curl_easy_perform(task->GetCurlHandle()), CURLE_OK);
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationTlsPinnedTest001, TestSize.Level1)
+{
+    HttpTlsTestServer server;
+    ASSERT_TRUE(server.Start());
+    HttpClientRequest request;
+    request.SetURL(BuildLocalTlsUrl(server.GetPort()));
+    request.SetCaData(server.GetRootCertPem());
+    request.SetPinnedPubkey(ComputeSpkiPin(server.GetServerCertPem()));
+    ASSERT_FALSE(request.GetPinnedPubkey().empty());
+    request.SetEnableCertRevocationCheck(true);
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_PROXY, ""), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_SSL_VERIFYHOST, 0L), CURLE_OK);
+    // A matching pin must not bypass an undetermined revocation status.
+    EXPECT_EQ(curl_easy_perform(task->GetCurlHandle()), CURLE_PEER_FAILED_VERIFICATION);
+}
+
+HWTEST_F(HttpClientTaskTest, CertRevocationTlsCustomValidationTest001, TestSize.Level1)
+{
+    HttpTlsTestServer server;
+    ASSERT_TRUE(server.Start());
+    HttpClientRequest request;
+    request.SetURL(BuildLocalTlsUrl(server.GetPort()));
+    request.SetEnableCertRevocationCheck(true);
+    int calls = 0;
+    request.SetValidationCallback([&calls](const std::vector<std::string> &, const std::string &, const std::string &) {
+        ++calls;
+        return true;
+    });
+    auto task = HttpSession::GetInstance().CreateTask(request);
+    ASSERT_NE(task, nullptr);
+    ASSERT_EQ(curl_easy_setopt(task->GetCurlHandle(), CURLOPT_PROXY, ""), CURLE_OK);
+    EXPECT_EQ(curl_easy_perform(task->GetCurlHandle()), CURLE_OK);
+    EXPECT_EQ(calls, 1);
+}
+#endif
 #endif
 
 #if defined(HTTP_MULTIPATH_CERT_ENABLE) || defined(HTTP_ONLY_VERIFY_ROOT_CA_ENABLE)

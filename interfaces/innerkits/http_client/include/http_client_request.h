@@ -630,6 +630,25 @@ public:
      * @return The SNI host name.
      */
     [[nodiscard]] const std::string &GetSniHostName() const;
+
+    /**
+     * Set whether to check the peer certificate revocation status using OCSP/CRL.
+     * Disabled by default. When enabled, revocation is checked after the peer certificate
+     * chain is verified during a new TLS handshake. A revoked certificate or an undetermined
+     * revocation status rejects the handshake and fails the request with error code 2300060.
+     * This option has no effect when a cached response is returned, certificate verification
+     * is skipped, or a custom validation callback is set. Enabling it forces a fresh connection
+     * and disables the TLS session cache, which may increase request latency.
+     * Effective only when built with HTTP_CERT_REVOCATION_ENABLE.
+     * @param enable Whether to enable certificate revocation checking.
+     */
+    void SetEnableCertRevocationCheck(bool enable);
+    /**
+     * Get whether certificate revocation checking is enabled.
+     * @return Whether certificate revocation checking is enabled.
+     */
+    [[nodiscard]] bool GetEnableCertRevocationCheck() const;
+
     /**
      * Set whether to verify the server certificate hostname. Enabled by default.
      * Disabling hostname verification does not disable certificate chain verification.
@@ -760,6 +779,7 @@ private:
     std::string dnsOverHttps_;
     std::string remoteValidation_;
     bool canSkipCertVerify_ = false;
+    bool enableCertRevocationCheck_ = false;
     bool enableAutoCookie_ = false;
     ValidationCallback validationCallback_;
     TlsOption tlsOptions_;

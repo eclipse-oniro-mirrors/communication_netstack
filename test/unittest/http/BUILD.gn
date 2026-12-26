@@ -185,6 +185,8 @@ ohos_unittest("http_unittest") {
       } else {
         deps += [ "$SUBSYSTEM_DIR/netstack/interfaces/innerkits/net_ssl:net_ssl" ]
       }
+      sources +=
+          [ "$NETSTACK_DIR/utils/common_utils/src/http_cert_revocation.cpp" ]
       external_deps += [ "init:libbegetutil" ]
       external_deps += [ "certificate_framework:certificate_framework_core" ]
       defines += [

@@ -129,7 +129,7 @@ static void CloseManagedSocket(const std::shared_ptr<EventManager> &eventManager
 {
     int sockFd = eventManager->GetSocketFd();
     if (sockFd >= 0) {
-        close(sockFd);
+        NETSTACK_FDSAN_CLOSE(sockFd, NETSTACK_FDSAN_TAG);
     }
     eventManager->SetSocketFd(-1);
 }
@@ -343,6 +343,7 @@ HWTEST_F(SocketTest, LocalSocketCloseWakesBlockedRecvWorker009, TestSize.Level1)
     auto eventManager = std::make_shared<EventManager>();
     int sv[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    NETSTACK_FDSAN_EXCHANGE(sv[0], NETSTACK_FDSAN_TAG);
     timeval recvTimeout = {10, 0};
     ASSERT_EQ(setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout)), 0);
     eventManager->SetSocketFd(sv[0]);
@@ -409,6 +410,7 @@ HWTEST_F(SocketTest, LocalSocketSendAfterCloseTest011, TestSize.Level1)
     auto eventManager = std::make_shared<EventManager>();
     int sv[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    NETSTACK_FDSAN_EXCHANGE(sv[0], NETSTACK_FDSAN_TAG);
     eventManager->SetSocketFd(sv[0]);
     LocalSocketCloseContext closeContext(env, eventManager);
     ASSERT_TRUE(LocalSocketExec::ExecLocalSocketClose(&closeContext));
@@ -525,7 +527,7 @@ HWTEST_F(SocketTest, LocalSocketServerManagerTest001, TestSize.Level1)
     EXPECT_EQ(mgr.GetAcceptFd(clientId), sv[0]);
     int dupFd = mgr.DupAcceptFd(clientId);
     EXPECT_GE(dupFd, 0);
-    close(dupFd);
+    NETSTACK_FDSAN_CLOSE(dupFd, NETSTACK_FDSAN_TAG);
     EXPECT_EQ(mgr.GetClientId(sv[0]), clientId);
     EXPECT_EQ(mgr.GetClientId(-1), -1);
 
@@ -579,10 +581,10 @@ HWTEST_F(SocketTest, LocalSocketServerManagerTest001, TestSize.Level1)
     }
     EXPECT_TRUE(stopReported);
 
-    close(mgr.stopEventFd_);
+    NETSTACK_FDSAN_CLOSE(mgr.stopEventFd_, NETSTACK_FDSAN_TAG);
     mgr.stopEventFd_ = -1;
     mgr.NotifyStopEvent(); // stopEventFd_ < 0 branch
-    close(mgr.epollFd_);
+    NETSTACK_FDSAN_CLOSE(mgr.epollFd_, NETSTACK_FDSAN_TAG);
     mgr.epollFd_ = -1;
     close(sv[1]);
     close(sv2[1]);
@@ -714,6 +716,7 @@ HWTEST_F(SocketTest, LocalSocketServerExecFdTest003, TestSize.Level1)
     // server end closes the listen fd through the CAS fast path
     int sv[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    NETSTACK_FDSAN_EXCHANGE(sv[0], NETSTACK_FDSAN_TAG);
     auto eventManager = std::make_shared<EventManager>();
     eventManager->SetSocketFd(sv[0]);
     auto mgr = new LocalSocketServerManager();
@@ -1156,9 +1159,9 @@ HWTEST_F(SocketTest, LocalSocketConnectionCloseUnregisterEpollTest001, TestSize.
     EXPECT_EQ(epoll_ctl(mgr->epollFd_, EPOLL_CTL_MOD, holder, &ev), -1);
     EXPECT_EQ(errno, ENOENT);
 
-    close(holder);
-    close(mgr->stopEventFd_);
-    close(mgr->epollFd_);
+    NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(holder);
+    NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(mgr->stopEventFd_);
+    NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(mgr->epollFd_);
     delete connData;
     eventManager->SetData(nullptr);
     delete mgr;
@@ -1175,7 +1178,7 @@ static void AddClientWithAcceptPathOptions(LocalSocketServerManager *mgr, uint32
         return;
     }
     if (mgr->AddAccept(sv[0]) <= 0) {
-        close(sv[0]);
+        NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(sv[0]);
         close(sv[1]);
         return;
     }
@@ -1238,6 +1241,7 @@ HWTEST_F(SocketTest, LocalSocketClientExecFdTest001, TestSize.Level1)
     napi_env env = nullptr;
     int sv[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    NETSTACK_FDSAN_EXCHANGE(sv[0], NETSTACK_FDSAN_TAG);
     auto eventManager = std::make_shared<EventManager>();
     eventManager->SetSocketFd(sv[0]);
     auto socketManager = new LocalSocketManager();
@@ -2042,7 +2046,7 @@ HWTEST_F(SocketTest, TcpSocketFdZeroTest001, TestSize.Level1)
             break;
         }
         if (sockFd > 0) {
-            close(sockFd);
+            NETSTACK_FDSAN_CLOSE(sockFd, NETSTACK_FDSAN_TAG);
         }
         sockFd = -1;
     }
@@ -2058,7 +2062,7 @@ HWTEST_F(SocketTest, TcpSocketFdZeroTest001, TestSize.Level1)
     TcpSetExtraOptionsContext extraContext(env, eventManager);
     EXPECT_TRUE(SocketExec::ExecTcpSetExtraOptions(&extraContext)) << "fd 0 must not be treated as bad fd";
 
-    close(sockFd);
+    NETSTACK_FDSAN_CLOSE(sockFd, NETSTACK_FDSAN_TAG);
     eventManager->SetSocketFd(-1);
     EXPECT_EQ(eventManager->GetSocketFd(), -1);
     EXPECT_FALSE(SocketExec::ExecTcpSetExtraOptions(&extraContext)) << "closed socket must be rejected";
@@ -2177,6 +2181,7 @@ HWTEST_F(SocketTest, ExecCloseNormalPathTest012, TestSize.Level1)
 {
     int fds[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    NETSTACK_FDSAN_EXCHANGE(fds[0], NETSTACK_FDSAN_TAG);
     auto eventManager = std::make_shared<EventManager>();
     eventManager->SetSocketFd(fds[0]);
     CloseContext context(nullptr, eventManager);
@@ -2191,10 +2196,11 @@ HWTEST_F(SocketTest, ExecCloseStaleFdNoResetTest013, TestSize.Level1)
 {
     int fds[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    NETSTACK_FDSAN_EXCHANGE(fds[0], NETSTACK_FDSAN_TAG);
     auto eventManager = std::make_shared<EventManager>();
     eventManager->SetSocketFd(fds[0]);
     /* 模拟：fd 已被其他路径关闭，但登记本还留着旧号（修复前的残留状态） */
-    close(fds[0]);
+    NETSTACK_FDSAN_CLOSE(fds[0], NETSTACK_FDSAN_TAG);
     CloseContext context(nullptr, eventManager);
     EXPECT_FALSE(SocketExec::ExecClose(&context));
     /* 修复点：close 失败路径也必须完成销号，不能把作废的 fd 号留在登记本里被再次 close */

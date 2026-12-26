@@ -781,7 +781,7 @@ int TCPSocket::Close()
 #ifdef OHOS_PLATFORM
     ConnectMonitor::GetInstance().Unregister(sockfd);
 #endif
-    int ret = close(sockfd);
+    int ret = NETSTACK_FDSAN_CLOSE(sockfd, NETSTACK_FDSAN_TAG);
     sockfd = -1;
     if (ret < 0) {
         NETSTACK_LOGE("sock closed failed, socket is %{public}d, errno is %{public}d", sockfd, errno);

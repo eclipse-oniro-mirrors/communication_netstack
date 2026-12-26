@@ -17,6 +17,8 @@
 #include "curl/curl.h"
 
 #include "http_handover_handler.h"
+#include "netstack_log.h"
+#include <sys/socket.h>
 
 namespace OHOS::NetStack::HttpOverCurl {
 namespace {
@@ -118,12 +120,17 @@ HWTEST_F(HttpHandoverHandlerTest, HttpHandoverHandlerTestOpenSocket, TestSize.Le
     curlsocktype purpose = CURLSOCKTYPE_IPCXN;
     curl_socket_t sockfd = OpenSocket(&handler, purpose, &addr);
     EXPECT_GE(sockfd, 0);
+    if (sockfd >= 0) {
+        NETSTACK_FDSAN_CLOSE(sockfd, NETSTACK_FDSAN_TAG);
+    }
 }
 
 HWTEST_F(HttpHandoverHandlerTest, HttpHandoverHandlerTestCloseSocketCallback, TestSize.Level2)
 {
     HttpHandoverHandler handler;
-    curl_socket_t fd = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    NETSTACK_FDSAN_EXCHANGE(fd, NETSTACK_FDSAN_TAG);
     int ret = CloseSocketCallback(&handler, fd);
     EXPECT_EQ(ret, 0);
 }

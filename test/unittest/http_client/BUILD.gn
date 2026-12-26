@@ -77,6 +77,13 @@ ohos_unittest("http_client_unittest") {
     "samgr:samgr_proxy",
   ]
 
+  if (!is_mingw && !is_mac && product_name != "ohos-sdk") {
+    sources += [
+      "$SUBSYSTEM_DIR/netstack/utils/common_utils/src/http_cert_revocation.cpp",
+    ]
+    external_deps += [ "certificate_framework:certificate_framework_core" ]
+  }
+
   if (defined(global_parts_info) &&
       defined(global_parts_info.communication_netmanager_base) &&
       global_parts_info.communication_netmanager_base) {
@@ -146,6 +153,12 @@ if (defined(global_parts_info) &&
       "openssl:libcrypto_shared",
       "openssl:libssl_shared",
     ]
+    if (!is_mingw && !is_mac && product_name != "ohos-sdk") {
+      sources += [
+        "$SUBSYSTEM_DIR/netstack/utils/common_utils/src/http_cert_revocation.cpp",
+      ]
+      external_deps += [ "certificate_framework:certificate_framework_core" ]
+    }
     part_name = "netstack"
     subsystem_name = "communication"
   }

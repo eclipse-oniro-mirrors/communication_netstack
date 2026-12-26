@@ -24,6 +24,7 @@
 
 #include "epoller.h"
 #include "file_descriptor.h"
+#include "netstack_log.h"
 #include "securec.h"
 
 namespace OHOS::NetStack::HttpOverCurl {
@@ -35,15 +36,23 @@ struct TimeoutTimer {
     TimeoutTimer()
     {
         underlying_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
     ~TimeoutTimer()
     {
-        close(underlying_);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_CLOSE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
     TimeoutTimer(const TimeoutTimer &) = delete;
-    TimeoutTimer(TimeoutTimer &&other) = default;
+    TimeoutTimer(TimeoutTimer &&other) noexcept : underlying_(other.underlying_)
+    {
+        other.underlying_ = -1;
+    }
 
     void RegisterForPolling(Epoller &poller) const
     {

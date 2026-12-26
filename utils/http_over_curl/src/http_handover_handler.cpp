@@ -80,6 +80,7 @@ curl_socket_t OpenSocket(void *user, curlsocktype purpose, struct curl_sockaddr 
         NETSTACK_LOGE("Failed to open socket: %{public}d, errno: %{public}d", sockfd, errno);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sockfd, NETSTACK_FDSAN_TAG);
     auto handover = static_cast<HttpHandoverHandler *>(user);
     if (handover) {
         handover->SetSocketOpenTime(sockfd);
@@ -93,7 +94,7 @@ int CloseSocketCallback(void *user, curl_socket_t fd)
     if (handover) {
         handover->EraseFd(fd);
     }
-    int ret = close(fd);
+    int ret = NETSTACK_FDSAN_CLOSE(fd, NETSTACK_FDSAN_TAG);
     // LCOV_EXCL_START
     if (ret < 0) {
         NETSTACK_LOGE("Failed to close socket: %{public}d, errno: %{public}d", fd, errno);

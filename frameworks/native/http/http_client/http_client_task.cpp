@@ -18,6 +18,9 @@
 #include "trace_events.h"
 #include <unistd.h>
 #include <openssl/ssl.h>
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+#include "http_cert_revocation.h"
+#endif
 #ifdef HTTP_MULTIPATH_CERT_ENABLE
 #include "cert_chain_verify_helper.h"
 #endif
@@ -757,6 +760,24 @@ CURLcode HttpClientTask::SslCtxFunction(CURL *curl, void *sslCtx)
     if (result != CURLE_OK) {
         return result;
     }
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+    if (ShouldCheckCertRevocation()) {
+        auto ctx = static_cast<SSL_CTX *>(sslCtx);
+        if (ctx == nullptr) {
+            return CURLE_SSL_CERTPROBLEM;
+        }
+#ifdef HTTP_MULTIPATH_CERT_ENABLE
+        // Verify the selected chain and its pin policy before checking revocation.
+        SSL_CTX_set_cert_verify_callback(ctx, CertRevocationMultiCandidateCallback, this);
+        return CURLE_OK;
+#else
+        if (request_.GetPinnedPubkey().empty()) {
+            SSL_CTX_set_verify(ctx, SSL_CTX_get_verify_mode(ctx), CertRevocationVerifyCallback);
+            return CURLE_OK;
+        }
+#endif
+    }
+#endif
     if (!request_.GetPinnedPubkey().empty()) {
         return VerifyRootCaSslCtxFunction(curl, sslCtx);
     }
@@ -868,18 +889,24 @@ static int VerifyCallback(int preverifyOk, X509_STORE_CTX *ctx)
         NETSTACK_LOGE("HttpClientTask is null, fail");
         return 0;
     }
-    if (task->IsRootCaVerifiedOk()) {
-        return preverifyOk;
+    if (!task->IsRootCaVerifiedOk()) {
+        int verifyResult = VerifyCertPubkey(cert, task->GetRequest().GetPinnedPubkey());
+        if (!task->IsRootCaVerified()) {
+            NETSTACK_LOGD("Verifying Root CA.");
+            task->SetRootCaVerifiedOk(verifyResult == CURLE_OK);
+            task->SetRootCaVerified();
+        }
+        if (verifyResult != CURLE_OK && depth == 0) {
+            return 0;
+        }
     }
-    int verifyResult = VerifyCertPubkey(cert, task->GetRequest().GetPinnedPubkey());
-    if (!task->IsRootCaVerified()) {
-        NETSTACK_LOGD("Verifying Root CA.");
-        task->SetRootCaVerifiedOk(verifyResult == CURLE_OK);
-        task->SetRootCaVerified();
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+    const auto &request = task->GetRequest();
+    if (preverifyOk == 1 && depth == 0 && request.GetEnableCertRevocationCheck() &&
+        !request.GetCanSkipCertVerifyFlag() && !request.GetValidationCallback()) {
+        return HttpCertRevocation::ApplyRevocationResult(preverifyOk, ctx);
     }
-    if (verifyResult != CURLE_OK && depth == 0) {
-        return 0;
-    }
+#endif
     return preverifyOk;
 }
 
@@ -902,6 +929,56 @@ void HttpClientTask::SetRootCaVerifiedOk(bool ok)
 {
     isRootCaVerifiedOk_ = ok;
 }
+#endif
+
+bool HttpClientTask::ShouldCheckCertRevocation() const
+{
+    return request_.GetEnableCertRevocationCheck() && !request_.GetCanSkipCertVerifyFlag() &&
+        !request_.GetValidationCallback();
+}
+
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+int HttpClientTask::CertRevocationVerifyCallback(int preverifyOk, X509_STORE_CTX *ctx)
+{
+    if (ctx == nullptr) {
+        NETSTACK_LOGE("CertRevocationVerifyCallback: ctx is nullptr, reject handshake");
+        return 0;
+    }
+    if (preverifyOk != 1 || X509_STORE_CTX_get_error_depth(ctx) != 0) {
+        return preverifyOk;
+    }
+    return HttpCertRevocation::ApplyRevocationResult(preverifyOk, ctx);
+}
+
+#ifdef HTTP_MULTIPATH_CERT_ENABLE
+int HttpClientTask::CertRevocationMultiCandidateCallback(X509_STORE_CTX *ctx, void *context)
+{
+    auto task = static_cast<HttpClientTask *>(context);
+    if (ctx == nullptr || task == nullptr) {
+        return 0;
+    }
+    OHOS::NetStack::CertChain::CertVerifyPolicy policy = {
+        [](STACK_OF(X509) *chain, void *data) {
+#ifdef HTTP_ONLY_VERIFY_ROOT_CA_ENABLE
+            const auto &pins = static_cast<HttpClientTask *>(data)->GetRequest().GetPinnedPubkey();
+            if (!pins.empty()) {
+                if (chain == nullptr) {
+                    return false;
+                }
+                auto count = sk_X509_num(chain);
+                return count > 0 && (VerifyCertPubkey(sk_X509_value(chain, count - 1), pins) == CURLE_OK ||
+                    VerifyCertPubkey(sk_X509_value(chain, 0), pins) == CURLE_OK);
+            }
+#endif
+            return true;
+        }, task};
+    int result = OHOS::NetStack::CertChain::CustomCertVerifyCallback(ctx, &policy);
+    if (result != 1 || !task->ShouldCheckCertRevocation()) {
+        return result;
+    }
+    return HttpCertRevocation::ApplyRevocationResult(result, ctx);
+}
+#endif
 #endif
 
 CURLcode HttpClientTask::VerifyRootCaSslCtxFunction(CURL *curl, void *sslCtx)
@@ -1533,6 +1610,17 @@ bool HttpClientTask::SetLowSpeedOption(CURL *handle)
     // LCOV_EXCL_STOP
 }
 
+bool HttpClientTask::SetCertRevocationOptions(CURL *curl)
+{
+#ifdef HTTP_CERT_REVOCATION_ENABLE
+    if (request_.GetEnableCertRevocationCheck()) {
+        NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_FRESH_CONNECT, 1L);
+        NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_SSL_SESSIONID_CACHE, 0L);
+    }
+#endif
+    return true;
+}
+
 bool HttpClientTask::DoSetCurlOptions()
 {
     NETSTACK_CURL_EASY_SET_OPTION(curlHandle_, CURLOPT_FOLLOWLOCATION, 1L);
@@ -1599,6 +1687,9 @@ bool HttpClientTask::SetCurlOptions()
         return false;
     }
     if (!SetAuthOptions(curlHandle_)) {
+        return false;
+    }
+    if (!SetCertRevocationOptions(curlHandle_)) {
         return false;
     }
     return true;

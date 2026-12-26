@@ -102,9 +102,10 @@ int ExecCommonUtils::MakeTcpSocket(sa_family_t family, bool needNonblock)
         return -1;
     }
     if (needNonblock && !MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, 0);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     return sock;
 }
 
@@ -120,9 +121,10 @@ int ExecCommonUtils::MakeUdpSocket(sa_family_t family)
         return -1;
     }
     if (!MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, 0);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     return sock;
 }
 
@@ -135,9 +137,10 @@ int ExecCommonUtils::MakeLocalSocket(int socketType, bool needNonblock)
         return -1;
     }
     if (needNonblock && !MakeNonBlock(sock)) {
-        close(sock);
+        NETSTACK_FDSAN_CLOSE(sock, 0);
         return -1;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     return sock;
 }
 

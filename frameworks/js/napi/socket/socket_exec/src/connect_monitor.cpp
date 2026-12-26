@@ -36,17 +36,21 @@ ConnectMonitor::ConnectMonitor()
     if (epollFd_ < 0) {
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(epollFd_, NETSTACK_FDSAN_TAG);
     eventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (eventFd_ < 0) {
+        NETSTACK_FDSAN_CLOSE(epollFd_, NETSTACK_FDSAN_TAG);
+        epollFd_ = -1;
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(eventFd_, NETSTACK_FDSAN_TAG);
     epoll_event ev {};
     ev.events = EPOLLIN;
     ev.data.fd = eventFd_;
     if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, eventFd_, &ev) < 0) {
-        close(eventFd_);
+        NETSTACK_FDSAN_CLOSE(eventFd_, NETSTACK_FDSAN_TAG);
         eventFd_ = -1;
-        close(epollFd_);
+        NETSTACK_FDSAN_CLOSE(epollFd_, NETSTACK_FDSAN_TAG);
         epollFd_ = -1;
     }
 }
@@ -60,10 +64,10 @@ ConnectMonitor::~ConnectMonitor()
         thread_.join();
     }
     if (eventFd_ >= 0) {
-        close(eventFd_);
+        NETSTACK_FDSAN_CLOSE(eventFd_, NETSTACK_FDSAN_TAG);
     }
     if (epollFd_ >= 0) {
-        close(epollFd_);
+        NETSTACK_FDSAN_CLOSE(epollFd_, NETSTACK_FDSAN_TAG);
     }
 }
 

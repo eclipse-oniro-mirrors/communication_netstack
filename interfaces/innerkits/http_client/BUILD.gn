@@ -63,6 +63,9 @@ config("http_client_config") {
       "$NETSTACK_DIR/frameworks/js/napi/http/http_exec/include",
     ]
   }
+  if (!is_mingw && !is_mac && product_name != "ohos-sdk") {
+    defines += [ "HTTP_CERT_REVOCATION_ENABLE" ]
+  }
   if (defined(global_parts_info) &&
       defined(global_parts_info.communication_netmanager_base) &&
       global_parts_info.communication_netmanager_base) {
@@ -172,7 +175,12 @@ ohos_shared_library("http_client") {
       "napi:ace_napi",
     ]
     if (product_name != "ohos-sdk") {
-      external_deps += [ "init:libbegetutil" ]
+      external_deps += [
+        "certificate_framework:certificate_framework_core",
+        "init:libbegetutil",
+      ]
+      sources +=
+          [ "$NETSTACK_DIR/utils/common_utils/src/http_cert_revocation.cpp" ]
     }
   }
 

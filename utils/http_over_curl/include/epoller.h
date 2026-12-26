@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "file_descriptor.h"
+#include "netstack_log.h"
 
 namespace OHOS::NetStack::HttpOverCurl {
 
@@ -29,15 +30,23 @@ struct Epoller {
     Epoller()
     {
         underlying_ = epoll_create1(EPOLL_CLOEXEC);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_EXCHANGE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
     ~Epoller()
     {
-        close(underlying_);
+        if (underlying_ >= 0) {
+            NETSTACK_FDSAN_CLOSE(underlying_, NETSTACK_FDSAN_TAG);
+        }
     }
 
     Epoller(const Epoller &) = delete;
-    Epoller(Epoller &&other) = default;
+    Epoller(Epoller &&other) noexcept : underlying_(other.underlying_)
+    {
+        other.underlying_ = -1;
+    }
 
     void RegisterMe(FileDescriptor descriptor) const
     {

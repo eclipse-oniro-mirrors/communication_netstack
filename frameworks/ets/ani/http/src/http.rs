@@ -365,6 +365,9 @@ pub fn http_set_options<C: RequestCallback + 'static>(
             set_validation_callback(env, request, remote_validation);
         }
     }
+    if let Some(enable) = options.enable_cert_revocation_check {
+        request.enable_cert_revocation_check(enable);
+    }
     if let Some(tls_options) = options.tls_options {
         let obj_data = tls_options;
         let string_class = env.find_class(signature::STRING).unwrap();

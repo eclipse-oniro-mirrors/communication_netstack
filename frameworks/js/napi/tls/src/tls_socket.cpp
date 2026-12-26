@@ -469,6 +469,7 @@ void TLSSocket::MakeIpSocket(sa_family_t family)
         CallOnErrorCallback(resErr, MakeErrnoString());
         return;
     }
+    NETSTACK_FDSAN_EXCHANGE(sock, NETSTACK_FDSAN_TAG);
     sockFd_ = sock;
 }
 
@@ -1699,7 +1700,7 @@ void TLSSocket::TLSSocketInternal::CloseTlsContext()
         tlsContextPointer_.reset();
     }
     if (detachedSocketFd_ >= 0) {
-        close(detachedSocketFd_);
+        NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(detachedSocketFd_);
         detachedSocketFd_ = -1;
     }
     socketDescriptor_ = -1;
@@ -1718,7 +1719,7 @@ void TLSSocket::TLSSocketInternal::CloseDetachedSocketFd()
 {
     std::unique_lock<std::shared_mutex> sslLock(mutexForSsl_);
     if (detachedSocketFd_ >= 0) {
-        close(detachedSocketFd_);
+        NETSTACK_FDSAN_CLOSE_BY_OWNER_TAG(detachedSocketFd_);
         detachedSocketFd_ = -1;
         socketDescriptor_ = -1;
     }

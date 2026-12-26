@@ -126,6 +126,8 @@ pub struct HttpRequestOptions<'local> {
 
     pub remote_validation: Option<AniObject<'local>>,
 
+    pub enable_cert_revocation_check: Option<bool>,
+
     pub tls_options: Option<AniObject<'local>>,
 
     pub server_authentication: Option<ServerAuthentication>,
