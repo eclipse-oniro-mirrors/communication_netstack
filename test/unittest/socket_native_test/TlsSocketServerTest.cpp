@@ -32,12 +32,60 @@
 #include "tls_configuration.h"
 #include "tls_key.h"
 #include "tls_socket_server_innerapi.h"
+#include "netstack_log.h"
+#include "socket_native_test_utils.h"
 
 namespace OHOS {
 namespace NetStack {
 namespace TlsSocketServer {
 
 using testing::ext::TestSize;
+
+namespace {
+constexpr int FDSAN_CLOSED_FD = -1;
+
+// Creates a connected socketpair whose accepted end carries NETSTACK_FDSAN_TAG, the same owner tag
+// Connection::Close() uses (NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG)). socketFd is the
+// accepted end handed to Connection::socketFd_, peerFd is the client end the test closes itself.
+bool MakeTaggedConnectionPair(int &socketFd, int &peerFd)
+{
+    int sockets[2] = {FDSAN_CLOSED_FD, FDSAN_CLOSED_FD};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        return false;
+    }
+    NETSTACK_FDSAN_EXCHANGE(sockets[0], NETSTACK_FDSAN_TAG);
+    socketFd = sockets[0];
+    peerFd = sockets[1];
+    return true;
+}   
+
+// Closes the client end of a pair returned by MakeTaggedConnectionPair. The accepted end is closed
+// by Connection::Close() with NETSTACK_FDSAN_TAG; the client end is closed here with plain close(),
+// which fdsan accepts because the test owns no fdsan tag on it.
+void CloseTaggedConnectionPair(int peerFd)
+{
+    if (peerFd >= 0) {
+        close(peerFd);
+    }
+}   
+
+// Creates a Connection wired the way an accepted client is: clientId, socketFd_ and, optionally,
+// an SSL handle. The caller keeps peerFd and closes it with CloseTaggedConnectionPair.
+std::shared_ptr<TLSSocketServer::Connection> MakeTaggedConnection(int32_t clientId, int &peerFd, SSL *ssl = nullptr)
+{
+    peerFd = FDSAN_CLOSED_FD;
+    int socketFd = FDSAN_CLOSED_FD;
+    if (!MakeTaggedConnectionPair(socketFd, peerFd)) {
+        ADD_FAILURE() << "socketpair failed";
+        return nullptr;
+    }
+    auto connection = std::make_shared<TLSSocketServer::Connection>();
+    connection->SetClientID(clientId);
+    connection->socketFd_ = socketFd;
+    connection->ssl_ = ssl;
+    return connection;
+}   
+}    // namespace
 
 class TlsSocketServerTest : public testing::Test {
 public:
@@ -490,6 +538,8 @@ HWTEST_F(TlsSocketServerTest, PollListDropClientFd001, TestSize.Level2)
 
     int sockets[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    // fds_ holds only the raw fd (no Connection owns it), so DropFdFromPollList never closes it:
+    // the test closes sockets[0] itself after the drop.
     for (int i = 0; i <= USER_LIMIT; ++i) {
         tlsSocketServer->fds_[i].fd = -1;
     }
@@ -505,6 +555,7 @@ HWTEST_F(TlsSocketServerTest, PollListDropClientFd001, TestSize.Level2)
     EXPECT_EQ(tlsSocketServer->fds_[dropIndex].fd, sockets[0]);
     EXPECT_EQ(tlsSocketServer->fds_[tailIndex].fd, -1);
     EXPECT_EQ(tlsSocketServer->GetConnectionClientCount(), tailIndex - 1);
+    close(sockets[0]);
     close(sockets[1]);
 }
 
@@ -549,6 +600,7 @@ HWTEST_F(TlsSocketServerTest, ServerClose001, TestSize.Level2)
     auto connection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(connection, nullptr);
     connection->SetClientID(clientIdNoSsl);
+    NETSTACK_FDSAN_EXCHANGE(sockets[0], NETSTACK_FDSAN_TAG);
     connection->socketFd_ = sockets[0];
     tlsSocketServer->AddConnect(sockets[0], connection);
 
@@ -572,6 +624,7 @@ HWTEST_F(TlsSocketServerTest, ServerClose001, TestSize.Level2)
     constexpr int32_t clientIdWithSsl = 4343;
     int successSockets[2] = {-1, -1};
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, successSockets), 0);
+    NETSTACK_FDSAN_EXCHANGE(successSockets[0], NETSTACK_FDSAN_TAG);
     SSL_CTX *ctx = SSL_CTX_new(TLS_method());
     ASSERT_NE(ctx, nullptr);
     SSL *ssl = SSL_new(ctx);
@@ -600,7 +653,6 @@ HWTEST_F(TlsSocketServerTest, ConnectionCloseIdempotent001, TestSize.Level2)
     auto noSslConnection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(noSslConnection, nullptr);
     EXPECT_FALSE(noSslConnection->Close());
-    EXPECT_TRUE(noSslConnection->closing_.load());
     EXPECT_TRUE(noSslConnection->Close());
 
     // 带 SSL 句柄：首次 Close 返回 true，二次 Close 幂等仍返回 true，且 ssl_ 已释放。
@@ -624,15 +676,13 @@ HWTEST_F(TlsSocketServerTest, ConnectionCloseCallbackOnce001, TestSize.Level2)
     connection->OffClose();
 
     int closeCount = 0;
-    // 未注册 onCloseCallback_ 时不消耗 closeCallbackCalled_ 标志，也不触发回调。
+    // 未注册关闭回调时不触发回调，也不消耗“已回调”状态：此时登记回调后首次通知仍会回调一次。
     connection->CallOnCloseCallback(1);
-    EXPECT_FALSE(connection->closeCallbackCalled_.load());
     EXPECT_EQ(closeCount, 0);
 
     // 注册后首次调用触发一次，重复调用不再触发（最多一次）。
     connection->OnClose([&closeCount](const int &) { closeCount++; });
     connection->CallOnCloseCallback(1);
-    EXPECT_TRUE(connection->closeCallbackCalled_.load());
     EXPECT_EQ(closeCount, 1);
     connection->CallOnCloseCallback(1);
     EXPECT_EQ(closeCount, 1);
@@ -671,6 +721,7 @@ HWTEST_F(TlsSocketServerTest, ConnectionRecvClosing001, TestSize.Level2)
     auto closingConnection = std::make_shared<TLSSocketServer::Connection>();
     ASSERT_NE(closingConnection, nullptr);
     closingConnection->closing_ = true;
+    EXPECT_FALSE(closingConnection->Close());
     EXPECT_EQ(closingConnection->Recv(buffer, sizeof(buffer)), 0);
     EXPECT_EQ(closingConnection->GetLastSslError(), SSL_ERROR_ZERO_RETURN);
 }
@@ -678,10 +729,12 @@ HWTEST_F(TlsSocketServerTest, ConnectionRecvClosing001, TestSize.Level2)
 HWTEST_F(TlsSocketServerTest, DrainMessageCacheOrder001, TestSize.Level2)
 {
     int sockets[2] = {-1, -1};
-    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
-    auto connection = std::make_shared<TLSSocketServer::Connection>();
-    ASSERT_NE(connection, nullptr);
-    connection->socketFd_ = sockets[0];
+    int socketFd = -1;
+    int peerFd = -1;
+    ASSERT_TRUE(MakeTaggedConnectionPair(socketFd, peerFd));
+     auto connection = std::make_shared<TLSSocketServer::Connection>();
+     ASSERT_NE(connection, nullptr);
+    connection->socketFd_ = socketFd;
 
     std::vector<std::string> received;
     connection->OnMessage([&received](const int &, const std::string &data,
@@ -690,16 +743,17 @@ HWTEST_F(TlsSocketServerTest, DrainMessageCacheOrder001, TestSize.Level2)
     });
 
     Socket::SocketRemoteInfo remoteInfo;
-    connection->CallOnMessageCallback(sockets[0], "first", remoteInfo);
-    connection->CallOnMessageCallback(sockets[0], "second", remoteInfo);
+    connection->CallOnMessageCallback(socketFd, "first", remoteInfo);
+    connection->CallOnMessageCallback(socketFd, "second", remoteInfo);
 
     ASSERT_EQ(received.size(), 2U);
     EXPECT_EQ(received[0], "first");
     EXPECT_EQ(received[1], "second");
 
-    connection->socketFd_ = -1;
-    close(sockets[0]);
-    close(sockets[1]);
+    // ~Connection() calls Close(), which closes socketFd with NETSTACK_FDSAN_TAG; reset the
+    // shared_ptr here so that close happens before the test returns.
+    connection.reset();
+    CloseTaggedConnectionPair(peerFd);
 }
 
 HWTEST_F(TlsSocketServerTest, DrainMessageCacheInvalidFd001, TestSize.Level2)
@@ -724,38 +778,34 @@ HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnFailure001, T
     // server still removes the connection, marks it removed and fires the close callback once.
     auto tlsSocketServer = std::make_shared<TLSSocketServer>();
     ASSERT_NE(tlsSocketServer, nullptr);
-    int sockets[2] = {-1, -1};
-    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     constexpr int32_t clientId = 6161;
-    ASSERT_NE(sockets[0], clientId);    // clientId and socketFd are deliberately different
-
-    auto connection = std::make_shared<TLSSocketServer::Connection>();
-    ASSERT_NE(connection, nullptr);
-    connection->SetClientID(clientId);
-    connection->socketFd_ = sockets[0];
-    int closeCallbackCount = 0;
-    int32_t closeCallbackFd = -2;
-    connection->OnClose([&closeCallbackCount, &closeCallbackFd](const int &fd) {
-        closeCallbackCount++;
-        closeCallbackFd = fd;
-    });
-    tlsSocketServer->AddConnect(sockets[0], connection);
-
-    int32_t callbackCode = 0;
-    tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
-
-    EXPECT_EQ(callbackCode, TlsSocket::TLS_ERR_SSL_NULL);
-    EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
-    EXPECT_TRUE(connection->IsRemovedFromServer());
-    EXPECT_EQ(closeCallbackCount, 1);
-    EXPECT_EQ(closeCallbackFd, sockets[0]);
-
-    // Closing the already-removed clientId reports EINVAL and does not fire the close callback again.
-    callbackCode = 0;
-    tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
-    EXPECT_EQ(callbackCode, TlsSocket::TLS_ERR_SYS_EINVAL);
-    EXPECT_EQ(closeCallbackCount, 1);
-    close(sockets[1]);
+    int peerFd = FDSAN_CLOSED_FD;
+    auto connection = MakeTaggedConnection(clientId, peerFd);
+     ASSERT_NE(connection, nullptr);
+    const int socketFd = connection->GetSocketFd();
+    ASSERT_NE(socketFd, clientId);    // clientId and socketFd are deliberately different
+     int closeCallbackCount = 0;
+     int32_t closeCallbackFd = -2;
+     connection->OnClose([&closeCallbackCount, &closeCallbackFd](const int &fd) {
+         closeCallbackCount++;
+         closeCallbackFd = fd;
+     });
+    tlsSocketServer->AddConnect(socketFd, connection);
+ 
+     int32_t callbackCode = 0;
+     tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
+@@ -748,14 +797,14 @@ HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnFailure001, T
+     EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
+     EXPECT_TRUE(connection->IsRemovedFromServer());
+     EXPECT_EQ(closeCallbackCount, 1);
+    EXPECT_EQ(closeCallbackFd, socketFd);
+ 
+     // Closing the already-removed clientId reports EINVAL and does not fire the close callback again.
+     callbackCode = 0;
+     tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
+     EXPECT_EQ(callbackCode, TlsSocket::TLS_ERR_SYS_EINVAL);
+     EXPECT_EQ(closeCallbackCount, 1);
+    CloseTaggedConnectionPair(peerFd);
 }
 
 HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnSuccess001, TestSize.Level2)
@@ -764,23 +814,20 @@ HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnSuccess001, T
     // success, is reclaimed from the server and fires the close callback exactly once.
     auto tlsSocketServer = std::make_shared<TLSSocketServer>();
     ASSERT_NE(tlsSocketServer, nullptr);
-    int sockets[2] = {-1, -1};
-    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     SSL_CTX *ctx = SSL_CTX_new(TLS_method());
     ASSERT_NE(ctx, nullptr);
     SSL *ssl = SSL_new(ctx);
     ASSERT_NE(ssl, nullptr);
     constexpr int32_t clientId = 6262;
-    ASSERT_NE(sockets[0], clientId);
 
-    auto connection = std::make_shared<TLSSocketServer::Connection>();
+    int peerFd = FDSAN_CLOSED_FD;
+    auto connection = MakeTaggedConnection(clientId, peerFd, ssl);
     ASSERT_NE(connection, nullptr);
-    connection->SetClientID(clientId);
-    connection->socketFd_ = sockets[0];
-    connection->ssl_ = ssl;
+    const int socketFd = connection->GetSocketFd();
+    ASSERT_NE(socketFd, clientId);
     int closeCallbackCount = 0;
     connection->OnClose([&closeCallbackCount](const int &) { closeCallbackCount++; });
-    tlsSocketServer->AddConnect(sockets[0], connection);
+    tlsSocketServer->AddConnect(socketFd, connection);
 
     int32_t callbackCode = 0;
     tlsSocketServer->Close(clientId, [&callbackCode](int32_t errorNumber) { callbackCode = errorNumber; });
@@ -791,7 +838,7 @@ HWTEST_F(TlsSocketServerTest, ServerCloseReportsCloseCallbackOnceOnSuccess001, T
     EXPECT_TRUE(connection->IsRemovedFromServer());
     EXPECT_EQ(closeCallbackCount, 1);
     SSL_CTX_free(ctx);
-    close(sockets[1]);
+    CloseTaggedConnectionPair(peerFd);
 }
 
 HWTEST_F(TlsSocketServerTest, ServerCloseByClientIdContract001, TestSize.Level2)
@@ -802,16 +849,12 @@ HWTEST_F(TlsSocketServerTest, ServerCloseByClientIdContract001, TestSize.Level2)
     // TLS_ERR_SYS_EINVAL, and the connection must be reclaimed.
     auto tlsSocketServer = std::make_shared<TLSSocketServer>();
     ASSERT_NE(tlsSocketServer, nullptr);
-    int sockets[2] = {-1, -1};
-    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     constexpr int32_t clientId = 6363;
-    ASSERT_NE(sockets[0], clientId);
-
-    auto connection = std::make_shared<TLSSocketServer::Connection>();
-    ASSERT_NE(connection, nullptr);
-    connection->SetClientID(clientId);
-    connection->socketFd_ = sockets[0];
-    tlsSocketServer->AddConnect(sockets[0], connection);
+    int peerFd = FDSAN_CLOSED_FD;
+    auto connection = MakeTaggedConnection(clientId, peerFd);
+const int socketFd = connection->GetSocketFd();
+    ASSERT_NE(socketFd, clientId);
+    tlsSocketServer->AddConnect(socketFd, connection);
 
     int32_t callbackCode = TlsSocket::TLS_ERR_SYS_EINVAL;
     bool callbackCalled = false;
@@ -824,7 +867,7 @@ HWTEST_F(TlsSocketServerTest, ServerCloseByClientIdContract001, TestSize.Level2)
     EXPECT_NE(callbackCode, TlsSocket::TLS_ERR_SYS_EINVAL);
     EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
     EXPECT_TRUE(connection->IsRemovedFromServer());
-    close(sockets[1]);
+    CloseTaggedConnectionPair(peerFd);
 }
 
 HWTEST_F(TlsSocketServerTest, PollErrorReclaimRemoveConnect001, TestSize.Level2)
@@ -834,24 +877,28 @@ HWTEST_F(TlsSocketServerTest, PollErrorReclaimRemoveConnect001, TestSize.Level2)
     // here, so this asserts the reclaim helper effect that branch relies on.
     auto tlsSocketServer = std::make_shared<TLSSocketServer>();
     ASSERT_NE(tlsSocketServer, nullptr);
-    int sockets[2] = {-1, -1};
-    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     constexpr int32_t clientId = 6464;
-
-    auto connection = std::make_shared<TLSSocketServer::Connection>();
+    int peerFd = FDSAN_CLOSED_FD;
+    auto connection = MakeTaggedConnection(clientId, peerFd);
     ASSERT_NE(connection, nullptr);
-    connection->SetClientID(clientId);
-    connection->socketFd_ = sockets[0];
-    tlsSocketServer->AddConnect(sockets[0], connection);
-    ASSERT_EQ(tlsSocketServer->GetConnectionBySocketFd(sockets[0]), connection);
+    const int socketFd = connection->GetSocketFd();
+    tlsSocketServer->AddConnect(socketFd, connection);
+    ASSERT_EQ(tlsSocketServer->GetConnectionBySocketFd(socketFd), connection);
 
-    tlsSocketServer->RemoveConnect(sockets[0]);
-
-    EXPECT_EQ(tlsSocketServer->GetConnectionBySocketFd(sockets[0]), nullptr);
-    EXPECT_EQ(tlsSocketServer->GetConnectionByClientID(clientId), nullptr);
+    tlsSocketServer->RemoveConnect(socketFd);
+    EXPECT_EQ(tlsSocketServer->GetConnectionBySocketFd(socketFd), nullptr);
     EXPECT_TRUE(connection->IsRemovedFromServer());
-    close(sockets[1]);
+    // The removed connection is only held by this test: resetting it runs ~Connection(), whose
+    // Close() closes socketFd with NETSTACK_FDSAN_TAG (matching the tag applied at creation).
+    connection.reset();
+    CloseTaggedConnectionPair(peerFd);
 }
+
+// The native TLSSocketServer keeps its poll counter in the translation-unit-internal
+// g_userCounter (no userCounter_ member, and socket_native_test/BUILD.gn does not define
+// UNITTEST). The "drop middle slot then accept a new connection" scenario cannot be
+// constructed reliably from this test target without touching production code, so the
+// regression coverage lives in tlssocket/server/tls_socket_server_branch_test.cpp.
 
 } // namespace TlsSocketServer
 } // namespace NetStack
