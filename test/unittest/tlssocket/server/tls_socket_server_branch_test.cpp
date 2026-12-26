@@ -439,6 +439,8 @@ bool AddSlotBranchConnection(TLSSocketServer &server, SlotBranchConnection &slot
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
         return false;
     }
+    // Same owner tag as Connection::Close()'s NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG).
+    NETSTACK_FDSAN_EXCHANGE(sockets[0], NETSTACK_FDSAN_TAG);
     slot.clientId = AllocateClientId(&server);
     slot.fd = sockets[0];
     slot.connection = std::make_shared<TLSSocketServer::Connection>();
