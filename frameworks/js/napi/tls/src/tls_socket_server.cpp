@@ -17,6 +17,7 @@
 
 #include <arpa/inet.h>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -91,6 +92,35 @@ std::string MakeSSLErrorString(int error)
 
 std::mutex g_slotMutex;
 std::unordered_map<const TLSSocketServer *, std::vector<int32_t>> g_slotClientIds;
+std::unordered_map<const TLSSocketServer *, int32_t> g_nextClientIds;
+
+int32_t AllocateClientId(const TLSSocketServer *server)
+{
+    std::lock_guard<std::mutex> lock(g_slotMutex);
+    int32_t &next = g_nextClientIds[server];
+    if (next < 1 || next == std::numeric_limits<int32_t>::max()) {
+        next = 1;
+    } else {
+        next++;
+    }
+    // The poll list slot index is reused after a middle slot is dropped, so the client id must
+    // never be derived from the slot counter. A wrapped value is skipped when it is still in use.
+    auto &slots = g_slotClientIds[server];
+    for (int32_t attempt = 0; attempt < USER_LIMIT + 1; ++attempt) {
+        bool inUse = false;
+        for (int32_t slotId : slots) {
+            if (slotId == next) {
+                inUse = true;
+                break;
+            }
+        }
+        if (!inUse) {
+            break;
+        }
+        next = (next == std::numeric_limits<int32_t>::max()) ? 1 : next + 1;
+    }
+    return next;
+}
 #if UNITTEST
 #else
 } // namespace
@@ -103,6 +133,7 @@ TLSSocketServer::~TLSSocketServer()
     {
         std::lock_guard<std::mutex> lock(g_slotMutex);
         g_slotClientIds.erase(this);
+        g_nextClientIds.erase(this);
     }
 
     if (listenSocketFd_ != -1) {
@@ -190,6 +221,26 @@ std::shared_ptr<TLSSocketServer::Connection> TLSSocketServer::GetConnectionBySlo
         return nullptr;
     }
     return connection;
+}
+
++void TLSSocketServer::RebindSlotClientId(int index)
+{
+    int fd = fds_[index].fd;
+    if (fd < 0) {
+        SetSlotClientId(index, 0);
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(connectMutex_);
+    for (const auto &item : clientIdConnections_) {
+        if (item.second == nullptr || item.second->IsRemovedFromServer()) {
+            continue;
+        }
+        if (item.second->GetSocketFd() == fd) {
+            SetSlotClientId(index, item.first);
+            return;
+        }
+    }
+    SetSlotClientId(index, 0);
 }
 
 void TLSSocketServer::CallSendCallback(int32_t err, TlsSocket::SendCallback callback)
@@ -1315,7 +1366,7 @@ bool TLSSocketServer::RecvLoop(const std::shared_ptr<Connection> &connection, in
             connection->CallOnMessageCallback(socketFd, std::string(buffer, len), remoteInfo);
             fds_[index].events = POLLIN | POLLRDHUP | POLLERR;
             if (!connection->HasPendingSslData()) {
-                return false;
+                return connection->IsRemovedFromServer();
             }
             continue;
         }
@@ -1372,11 +1423,57 @@ void TLSSocketServer::Connection::CallOnMessageCallback(int32_t socketFd, std::s
                                                         const Socket::SocketRemoteInfo &remoteInfo)
 {
     (void)socketFd;
+    const std::size_t messageSize = data.size();
+    bool overflow = false;
     {
         std::lock_guard<std::mutex> lock(messageMutex_);
-        dataCache_->Set({std::move(data), remoteInfo});
+        dataCache_->Set(CacheInfo{std::move(data), remoteInfo});
+        cachedCount++;
+        cachedBytes += messageSize;
+        if (cachedCount > MAX_CACHED_MESSAGE_COUNT || cachedBytes > MAX_CACHED_MESSAGE_BYTES) {
+            dataCache_->Clear();
+            cachedCount = 0;
+            cachedBytes = 0;
+            overflow = true;
+        }
+    }
+    if (overflow) {
+        HandleMessageCacheOverflow();
+        return;
     }
     DrainMessageCache();
+}
+
+void TLSSocketServer::Connection::HandleMessageCacheOverflow()
+{
+    MarkRemovedFromServer();
+    CallOnErrorCallback(TlsSocket::TlsSocketError::TLS_ERR_SYS_BASE + ENOBUFS,
+                        "message cache overflow, connection closed");
+    int32_t socketFd = GetSocketFd();
+    auto server = owner_.lock();
+    (void)Close();
+    if (server != nullptr) {
+        server->RemoveConnectByClientID(GetClientID());
+    }
+    CallOnCloseCallback(socketFd);
+}
+
+void TLSSocketServer::Connection::DeliverPendingMessages(const std::deque<CacheInfo> &pending,
+                                                         const OnMessageCallback &callback, int32_t socketFd)
+{
+    if (socketFd < 0) {
+        if (!pending.empty()) {
+            NETSTACK_LOGE("drop %{public}d cached messages for invalid socketFd %{public}d",
+                          static_cast<int>(pending.size()), socketFd);
+        }
+        return;
+    }
+    for (const auto &cache : pending) {
+        if (closing_.load() || IsRemovedFromServer()) {
+            break;
+        }
+        callback(socketFd, cache.data, cache.remoteInfo);
+    }
 }
 
 void TLSSocketServer::Connection::DrainMessageCache()
@@ -1388,7 +1485,7 @@ void TLSSocketServer::Connection::DrainMessageCache()
         {
             std::lock_guard<std::mutex> lock(messageMutex_);
             if (drainingMessage_ || !onMessageCallback_) {
-                // Keep messages cached until a listener registers; Set() enforces the bound.
+                // Keep messages cached until a listener registers; Set() reports overflow instead of dropping.
                 return;
             }
             drainingMessage_ = true;
@@ -1396,20 +1493,21 @@ void TLSSocketServer::Connection::DrainMessageCache()
             socketFd = GetSocketFd();
             CacheInfo cache;
             while (dataCache_->TryGet(cache)) {
+                cachedCount--;
+                cachedBytes -= cache.data.size();
                 pending.push_back(std::move(cache));
             }
         }
-        if (socketFd >= 0) {
-            for (const auto &cache : pending) {
-                callback(socketFd, cache.data, cache.remoteInfo);
-            }
-        } else if (!pending.empty()) {
-            NETSTACK_LOGE("drop %{public}d cached messages for invalid socketFd %{public}d",
-                          static_cast<int>(pending.size()), socketFd);
-        }
+        DeliverPendingMessages(pending, callback, socketFd);
         {
             std::lock_guard<std::mutex> lock(messageMutex_);
             drainingMessage_ = false;
+            if (closing_.load() || IsRemovedFromServer()) {
+                dataCache_->Clear();
+                cachedCount = 0;
+                cachedBytes = 0;
+                return;
+            }
             if (dataCache_->IsEmpty()) {
                 return;
             }
@@ -1580,13 +1678,16 @@ bool TLSSocketServer::DropFdFromPollList(int &fd_index)
         NETSTACK_LOGI("drop listenFd from poll List, userCounter_ = %{public}d", userCounter_.load());
     } else {
         // remove the fd_index, and insert the last index
-        fds_[fd_index].fd = fds_[userCounter_.load()].fd;
-        SetSlotClientId(fd_index, GetSlotClientId(userCounter_.load()));
-        fds_[userCounter_.load()].fd = -1;
-        fds_[userCounter_.load()].events = 0;
-        SetSlotClientId(userCounter_.load(), 0);
+        int tailIndex = userCounter_.load();
+        fds_[fd_index].fd = fds_[tailIndex].fd;
+        fds_[tailIndex].fd = -1;
+        fds_[tailIndex].events = 0;
         fd_index--;
         userCounter_--;
+        // The moved connection keeps its own clientId; the slot mapping is rebuilt from the
+        // connection table so it can never point at a different connection.
+        RebindSlotClientId(fd_index + 1);
+        SetSlotClientId(tailIndex, 0);
         NETSTACK_LOGI("drop clientFd from poll List, userCounter_ = %{public}d", userCounter_.load());
     }
     bool empty = true;
@@ -1632,6 +1733,9 @@ bool TLSSocketServer::HandlePollError(int index)
 {
     int fd = fds_[index].fd;
     auto connection = GetConnectionBySlot(index);
+    if (connection == nullptr) {
+        connection = GetConnectionBySocketFd(fd);
+    }
     if (connection != nullptr) {
         uint16_t revents = static_cast<uint16_t>(fds_[index].revents);
         int errCode = GetPollErrorCode(fd, revents);
@@ -1640,6 +1744,8 @@ bool TLSSocketServer::HandlePollError(int index)
                                             strerror(errCode));
         }
         connection->CallOnCloseCallback(fd);
+        // Release the connection resources even when the slot mapping could not resolve it.
+        (void)connection->Close();
         RemoveConnectByClientID(connection->GetClientID());
     }
     return DropFdFromPollList(index);
@@ -1683,7 +1789,7 @@ void TLSSocketServer::PollLoop(const TlsSocket::TLSConnectOptions &tlsListenOpti
         }
         for (int i = 0; i < userCounter_.load() + 1; ++i) {
             if (fds_[i].fd == listenSocketFd_ && (static_cast<uint16_t>(fds_[i].revents) & POLLIN)) {
-                ProcessTcpAccept(tlsListenOptions, userCounter_.load() + 1);
+                ProcessTcpAccept(tlsListenOptions, AllocateClientId(this));
             } else if (fds_[i].revents != 0) {
                 exitLoop = HandleClientPollEvent(i);
             }
