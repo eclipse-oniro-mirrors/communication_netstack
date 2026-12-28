@@ -26,7 +26,6 @@
 #define LOG_DOMAIN 0xD0015B0
 
 // fdsan owner tag: use hilog domain as the business tag
-// Android targets API 26 where fdsan (API 29) is unavailable; falls back to 0ULL below.
 #if !defined(__ANDROID__) && !defined(NETSTACK_FDSAN_TAG)
 #define NETSTACK_FDSAN_TAG fdsan_create_owner_tag(FDSAN_OWNER_TYPE_DEFAULT, LOG_DOMAIN)
 #endif
@@ -88,8 +87,7 @@ static void NetStackPrintLog(const char *fmt, ...)
 #define NETSTACK_FDSAN_TAG 0ULL
 #endif
 
-// fdsan is only available on OHOS targets; host builds (LINUX_PLATFORM) and
-// Android (API 26 < 29) fall back to close().
+// fdsan is only available on OHOS targets; host builds (LINUX_PLATFORM) fall back to close().
 #if defined(_WIN32) || defined(__APPLE__) || defined(LINUX_PLATFORM) || defined(__ANDROID__)
 #define NETSTACK_FDSAN_EXCHANGE(fd, tag) ((void)0)
 #define NETSTACK_FDSAN_CLOSE(fd, tag) close(fd)
