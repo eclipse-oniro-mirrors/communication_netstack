@@ -127,6 +127,13 @@ bool CheckWrappedObjectTypeTag(napi_env env, napi_value value, WrappedObjectType
     return matched;
 }
 
+bool ShouldCreateAsyncWorkForOutAsyncWork(const BaseContext &context,
+                                          const std::shared_ptr<EventManager> &sharedManager)
+{
+    return !context.IsParseOK() || context.IsPermissionDenied() || context.IsNoAllowedHost() ||
+           context.IsCleartextNotPermitted() || (sharedManager && sharedManager->IsEventDestroy());
+}
+
 static void ThrowParseCodeError(napi_env env, bool isThrowBusinessError)
 {
     if (isThrowBusinessError) {
