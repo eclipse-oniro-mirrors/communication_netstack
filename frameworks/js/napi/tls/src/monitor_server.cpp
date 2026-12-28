@@ -224,7 +224,7 @@ enum class OrderedPushResult {
     PUSHED,
     UNAVAILABLE,
     DROPPED,
-    OVERFLOW,
+    QUEUE_OVERFLOW,
 };
 
 void EmitMessageOnLoop(napi_env env, const std::shared_ptr<EventManager> &manager,
@@ -384,7 +384,7 @@ OrderedPushResult PushOrderedMessage(napi_env env, const std::shared_ptr<EventMa
         if (channel->queue.size() >= MAX_ORDERED_MESSAGE_QUEUE) {
             NETSTACK_LOGE("ordered message queue overflow, clientId=%{public}d bytes=%{public}d",
                           data->clientID, static_cast<int>(data->data.size()));
-            return OrderedPushResult::OVERFLOW;
+            return OrderedPushResult::QUEUE_OVERFLOW;
         }
         bool empty = channel->queue.empty();
         channel->queue.push_back({env, manager, data});
@@ -898,7 +898,7 @@ void MonitorServer::EmitMessageEvent(const std::shared_ptr<EventManager> &eventM
     if (result == OrderedPushResult::UNAVAILABLE) {
         eventManager->EmitByUvWithoutCheckShared(std::string(EVENT_MESSAGE), messageRecvParma,
             EventMessageCallback, DeleteMessageRecvParma);
-    } else if (result == OrderedPushResult::OVERFLOW) {
+    } else if (result == OrderedPushResult::QUEUE_OVERFLOW) {
         HandleOrderedQueueOverflow(eventManager, clientFd, messageRecvParma);
     }
 }
