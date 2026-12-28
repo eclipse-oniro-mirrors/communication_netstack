@@ -1260,7 +1260,7 @@ int SSL_accept_with_retry(SSL* ssl)
 {
     if (ssl == nullptr) {
         NETSTACK_LOGE("SSL_accept_with_retry: ssl pointer is null");
-        return SSL_ERROR_RETURN;
+        return -1;
     }
 
     constexpr int MAX_RETRY = 3;
