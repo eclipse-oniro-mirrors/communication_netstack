@@ -31,6 +31,10 @@
 #include <sys/ioctl.h>
 #include <atomic>
 
+#ifndef POLLRDHUP
+#define POLLRDHUP 0x2000
+#endif
+
 #include "base_context.h"
 #include "netstack_common_utils.h"
 #include "netstack_log.h"
