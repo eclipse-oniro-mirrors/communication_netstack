@@ -17,9 +17,11 @@
 #define COMMUNICATIONNETSTACK_HTTP_INTERCEPTOR_H
 
 #include <atomic>
+#include <memory>
 #include <queue>
 #include <mutex>
 #include <map>
+#include <utility>
 #include "curl/curl.h"
 #include "base_context.h"
 #include "http_request_options.h"
@@ -86,47 +88,91 @@ public:
                                                    size_t memBytes);
 
 private:
-    struct InitialRequestInterceptorHandle {
+    struct InterceptorHandleBase {
+        std::weak_ptr<RequestContext> context;
+        std::atomic<bool> settled_{false};
+
+        explicit InterceptorHandleBase(std::weak_ptr<RequestContext> ctx) : context(std::move(ctx)) {}
+
+        bool TrySettle()
+        {
+            return !settled_.exchange(true);
+        }
+
+        std::shared_ptr<RequestContext> LockContext() const
+        {
+            return context.lock();
+        }
+
+        virtual ~InterceptorHandleBase() = default;
+    };
+
+    struct InitialRequestInterceptorHandle : InterceptorHandleBase {
         std::function<bool()> after;
-        RequestContext *context = nullptr;
         std::function<void()> block;
-        napi_value reqContext;
-        napi_value resContext;
-        std::atomic<bool> deleted_ = false;
-        ~InitialRequestInterceptorHandle() = default;
-    };
-    struct CacheCheckedInterceptorHandle {
-        std::function<bool()> after;
-        RequestContext *context = nullptr;
-        std::function<void()> block;
-        napi_value reqContext;
-        napi_value resContext;
-        std::atomic<bool> deleted_ = false;
-        ~CacheCheckedInterceptorHandle() = default;
-    };
-    struct FinalResponseInterceptorHandle {
-        std::function<void()> after;
-        RequestContext *context = nullptr;
-        napi_value reqContext;
-        napi_value resContext;
-        std::atomic<bool> deleted_ = false;
-        ~FinalResponseInterceptorHandle() = default;
-    };
-    struct RedirectionInterceptorHandle {
-        std::function<void()> handleRedirect;
-        std::function<void()> handleCompletion;
-        RequestContext *context;
-        HttpOverCurl::RedirectionInterceptorInfo *handleInfo;
-        napi_value reqContext;
-        napi_value resContext;
-        std::atomic<bool> deleted_ = false;
-        RedirectionInterceptorHandle(std::function<void()> redirect, std::function<void()> completion,
-            HttpOverCurl::RedirectionInterceptorInfo *info, napi_value requestContext, napi_value responseContext)
-            : handleRedirect(std::move(redirect)), handleCompletion(std::move(completion)), context(nullptr),
-              handleInfo(info), reqContext(requestContext), resContext(responseContext)
+        napi_value reqContext = nullptr;
+        napi_value resContext = nullptr;
+
+        InitialRequestInterceptorHandle(std::weak_ptr<RequestContext> ctx, std::function<bool()> afterFunc,
+                                        std::function<void()> blockFunc, napi_value req, napi_value res)
+            : InterceptorHandleBase(std::move(ctx)), after(std::move(afterFunc)), block(std::move(blockFunc)),
+              reqContext(req), resContext(res)
         {
         }
-        ~RedirectionInterceptorHandle() = default;
+    };
+    struct CacheCheckedInterceptorHandle : InterceptorHandleBase {
+        std::function<bool()> after;
+        std::function<void()> block;
+        napi_value reqContext = nullptr;
+        napi_value resContext = nullptr;
+
+        CacheCheckedInterceptorHandle(std::weak_ptr<RequestContext> ctx, std::function<bool()> afterFunc,
+                                      std::function<void()> blockFunc, napi_value req, napi_value res)
+            : InterceptorHandleBase(std::move(ctx)), after(std::move(afterFunc)), block(std::move(blockFunc)),
+              reqContext(req), resContext(res)
+        {
+        }
+    };
+    struct FinalResponseInterceptorHandle : InterceptorHandleBase {
+        std::function<void()> after;
+        napi_value reqContext = nullptr;
+        napi_value resContext = nullptr;
+
+        FinalResponseInterceptorHandle(std::weak_ptr<RequestContext> ctx, std::function<void()> afterFunc,
+                                       napi_value req, napi_value res)
+            : InterceptorHandleBase(std::move(ctx)), after(std::move(afterFunc)), reqContext(req), resContext(res)
+        {
+        }
+    };
+    struct RedirectionInterceptorHandle : InterceptorHandleBase {
+        std::function<void()> handleRedirect;
+        std::function<void()> handleCompletion;
+        HttpOverCurl::RedirectionInterceptorInfo *handleInfo = nullptr;
+        napi_value reqContext = nullptr;
+        napi_value resContext = nullptr;
+
+        RedirectionInterceptorHandle(std::weak_ptr<RequestContext> ctx, std::function<void()> redirect,
+                                     std::function<void()> completion,
+                                     HttpOverCurl::RedirectionInterceptorInfo *info,
+                                     napi_value requestContext, napi_value responseContext)
+            : InterceptorHandleBase(std::move(ctx)), handleRedirect(std::move(redirect)),
+              handleCompletion(std::move(completion)), handleInfo(info), reqContext(requestContext),
+              resContext(responseContext)
+        {
+        }
+
+        ~RedirectionInterceptorHandle() override
+        {
+            ReleaseHandleInfo();
+        }
+
+        void ReleaseHandleInfo()
+        {
+            if (handleInfo != nullptr) {
+                delete handleInfo;
+                handleInfo = nullptr;
+            }
+        }
     };
 
     RequestInterceptor initialRequestInterceptorCallback_ = nullptr;
@@ -150,8 +196,9 @@ private:
     static napi_value OnResolveInitialRequestInterceptor(napi_env env, napi_callback_info info);
     static napi_value OnRejectInitialRequestInterceptor(napi_env env, napi_callback_info info);
     static void HandlePromiseThenInitialRequestInterceptor(
-        napi_env env, InitialRequestInterceptorHandle *handle, napi_value promise);
-    static void HandlePromiseInitialRequestInterceptor(napi_env env, InitialRequestInterceptorHandle *handle);
+        napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle, napi_value promise);
+    static void HandlePromiseInitialRequestInterceptor(
+        napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle);
 
     static void ApplyContinueRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle);
     static void ApplyBlockRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle);
@@ -162,8 +209,9 @@ private:
     static napi_value OnResolveRedirectionInterceptor(napi_env env, napi_callback_info info);
     static napi_value OnRejectRedirectionInterceptor(napi_env env, napi_callback_info info);
     static void HandlePromiseThenRedirectionInterceptor(
-        napi_env env, RedirectionInterceptorHandle *handle, napi_value promise);
-    static void HandlePromiseRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle);
+        napi_env env, const std::shared_ptr<RedirectionInterceptorHandle> &handle, napi_value promise);
+    static void HandlePromiseRedirectionInterceptor(
+        napi_env env, const std::shared_ptr<RedirectionInterceptorHandle> &handle);
 
     static void ApplyContinueFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle);
     static void ApplyBlockFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle);
@@ -172,8 +220,9 @@ private:
     static napi_value OnResolveFinalResponseInterceptor(napi_env env, napi_callback_info info);
     static napi_value OnRejectFinalResponseInterceptor(napi_env env, napi_callback_info info);
     static void HandlePromiseThenFinalResponseInterceptor(
-        napi_env env, FinalResponseInterceptorHandle *handle, napi_value promise);
-    static void HandlePromiseFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle);
+        napi_env env, const std::shared_ptr<FinalResponseInterceptorHandle> &handle, napi_value promise);
+    static void HandlePromiseFinalResponseInterceptor(
+        napi_env env, const std::shared_ptr<FinalResponseInterceptorHandle> &handle);
 
     static void ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle);
     static void ApplyBlockCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle);
@@ -182,8 +231,9 @@ private:
     static napi_value OnResolveCacheCheckedInterceptor(napi_env env, napi_callback_info info);
     static napi_value OnRejectCacheCheckedInterceptor(napi_env env, napi_callback_info info);
     static void HandlePromiseThenCacheCheckedInterceptor(
-        napi_env env, CacheCheckedInterceptorHandle *handle, napi_value promise);
-    static void HandlePromiseCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle);
+        napi_env env, const std::shared_ptr<CacheCheckedInterceptorHandle> &handle, napi_value promise);
+    static void HandlePromiseCacheCheckedInterceptor(
+        napi_env env, const std::shared_ptr<CacheCheckedInterceptorHandle> &handle);
 
     static void ApplyContinueConnectNetworkInterceptor(napi_env env, InitialRequestInterceptorHandle *handle);
     static void SetCurlPostFields(CURL *easyHander, const void *data, size_t length);
@@ -195,8 +245,9 @@ private:
     static napi_value OnResolveConnectNetworkInterceptor(napi_env env, napi_callback_info info);
     static napi_value OnRejectConnectNetworkInterceptor(napi_env env, napi_callback_info info);
     static void HandlePromiseThenConnectNetworkInterceptor(
-        napi_env env, InitialRequestInterceptorHandle *handle, napi_value promise);
-    static void HandlePromiseConnectNetworkInterceptor(napi_env env, InitialRequestInterceptorHandle *handle);
+        napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle, napi_value promise);
+    static void HandlePromiseConnectNetworkInterceptor(
+        napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle);
 };
 } // namespace OHOS::NetStack::Http
 

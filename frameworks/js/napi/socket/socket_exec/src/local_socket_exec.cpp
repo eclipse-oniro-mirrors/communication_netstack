@@ -145,6 +145,7 @@ napi_value NewInstanceWithConstructor(napi_env env, napi_callback_info info, nap
         delete sharedManager;
         return NapiUtils::GetUndefined(env);
     }
+    ModuleTemplate::SetWrappedObjectTypeTag(env, result, ModuleTemplate::WrappedObjectType::SHARED_MANAGER);
     return result;
 }
 // LCOV_EXCL_STOP

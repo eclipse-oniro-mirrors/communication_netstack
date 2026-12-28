@@ -181,6 +181,9 @@ void HttpModuleExports::DefineHttpInterceptorChainClass(napi_env env, napi_value
             if (status != napi_ok) {
                 NETSTACK_LOGE("Failed to wrap HttpInterceptorChain, status=%{public}d", status);
                 delete chain;
+            } else {
+                ModuleTemplate::SetWrappedObjectTypeTag(
+                    env, thisVal, ModuleTemplate::WrappedObjectType::HTTP_INTERCEPTOR_CHAIN);
             }
             return thisVal;
         });
@@ -428,7 +431,9 @@ napi_value HttpModuleExports::HttpRequest::Destroy(napi_env env, napi_callback_i
     NAPI_CALL(env, napi_get_cb_info(env, info, nullptr, nullptr, &thisVal, nullptr));
     EventManagerWrapper *wrapper = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (napiRet != napi_ok) {
+    if (napiRet != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::EVENT_MANAGER_WRAPPER)) {
         NETSTACK_LOGE("get event manager in napi_unwrap failed, napi_ret is %{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
@@ -493,7 +498,10 @@ napi_value MetadataReceiveListener(napi_env env, napi_callback_info info, bool s
 
     EventManagerWrapper *wrapper = nullptr;
     auto status = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (status != napi_ok || wrapper == nullptr || wrapper->sharedManager == nullptr) {
+    if (status != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::EVENT_MANAGER_WRAPPER) ||
+        wrapper == nullptr || wrapper->sharedManager == nullptr) {
         NETSTACK_LOGE("get metadata event manager failed, napi_ret is %{public}d", status);
         return NapiUtils::GetUndefined(env);
     }
@@ -606,7 +614,10 @@ napi_value HttpModuleExports::HttpRequest::EnableAutoCookie(napi_env env, napi_c
 
     EventManagerWrapper *wrapper = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (napiRet != napi_ok || wrapper == nullptr) {
+    if (napiRet != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, thisVal, ModuleTemplate::WrappedObjectType::EVENT_MANAGER_WRAPPER) ||
+        wrapper == nullptr) {
         NETSTACK_LOGE("EnableAutoCookie: failed to get event manager wrapper");
         return NapiUtils::GetUndefined(env);
     }
@@ -655,7 +666,10 @@ napi_value HttpModuleExports::HttpInterceptorChain::GetChain(napi_env env, napi_
     }
     HttpInterceptorChain *chain = nullptr;
     status = napi_unwrap(env, this_arg, reinterpret_cast<void **>(&chain));
-    if (status != napi_ok || chain == nullptr) {
+    if (status != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, this_arg, ModuleTemplate::WrappedObjectType::HTTP_INTERCEPTOR_CHAIN) ||
+        chain == nullptr) {
         NETSTACK_LOGE("Failed to unwrap HttpInterceptorChain in GetChain");
         return NapiUtils::CreateArray(env, 0);
     }
@@ -696,7 +710,10 @@ napi_value HttpModuleExports::HttpInterceptorChain::AddChain(napi_env env, napi_
 
     HttpInterceptorChain *chain = nullptr;
     status = napi_unwrap(env, this_arg, reinterpret_cast<void **>(&chain));
-    if (status != napi_ok || chain == nullptr) {
+    if (status != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, this_arg, ModuleTemplate::WrappedObjectType::HTTP_INTERCEPTOR_CHAIN) ||
+        chain == nullptr) {
         NETSTACK_LOGE("Failed to unwrap chain in AddChain");
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return rs;
@@ -764,7 +781,10 @@ napi_value HttpModuleExports::HttpInterceptorChain::Apply(napi_env env, napi_cal
     }
     HttpInterceptorChain *chain = nullptr;
     status = napi_unwrap(env, this_arg, reinterpret_cast<void **>(&chain));
-    if (status != napi_ok || chain == nullptr) {
+    if (status != napi_ok ||
+        !ModuleTemplate::CheckWrappedObjectTypeTag(
+            env, this_arg, ModuleTemplate::WrappedObjectType::HTTP_INTERCEPTOR_CHAIN) ||
+        chain == nullptr) {
         NETSTACK_LOGE("Failed to unwrap chain in Apply");
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return rs;

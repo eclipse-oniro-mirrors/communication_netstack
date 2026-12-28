@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <new>
 #include <string>
 #include <utility>
 #include <sstream>
@@ -62,6 +63,53 @@ inline bool NetStackCurlEasySetOption(CURL *handle, CURLoption opt, void *data,
 }
 
 namespace OHOS::NetStack::Http {
+
+namespace {
+template <typename Handle>
+struct InterceptorCallbackData {
+    explicit InterceptorCallbackData(std::shared_ptr<Handle> h) : handle(std::move(h)) {}
+
+    std::shared_ptr<Handle> handle;
+};
+
+template <typename Handle>
+void InterceptorCallbackDataFinalizer(napi_env, void *data, void *)
+{
+    delete static_cast<InterceptorCallbackData<Handle> *>(data);
+}
+
+template <typename Handle>
+napi_value CreateInterceptorCallbackFunction(napi_env env, const char *name, napi_callback callback,
+                                             const std::shared_ptr<Handle> &handle)
+{
+    auto *data = new (std::nothrow) InterceptorCallbackData<Handle>(handle);
+    if (data == nullptr) {
+        return nullptr;
+    }
+    napi_value func = NapiUtils::CreateFunction(env, name, callback, data);
+    if (func == nullptr) {
+        delete data;
+        return nullptr;
+    }
+    napi_status status =
+        napi_add_finalizer(env, func, data, InterceptorCallbackDataFinalizer<Handle>, nullptr, nullptr);
+    if (status != napi_ok) {
+        NETSTACK_LOGE("add interceptor callback finalizer failed, status: %{public}d", status);
+        delete data;
+        return nullptr;
+    }
+    return func;
+}
+
+template <typename Handle>
+std::shared_ptr<Handle> GetInterceptorHandleFromCallback(void *data)
+{
+    if (data == nullptr) {
+        return nullptr;
+    }
+    return static_cast<InterceptorCallbackData<Handle> *>(data)->handle;
+}
+} // namespace
 
 HttpInterceptor::~HttpInterceptor() { }
 
@@ -138,9 +186,13 @@ const RequestInterceptor &HttpInterceptor::GetConnectNetworkInterceptorCallback(
 // InitialRequestInterceptor
 void HttpInterceptor::ApplyContinueInitialRequestInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("INITIAL_REQUEST_CONTINUE");
     auto newUrl = NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, handle->reqContext, "url"));
-    handle->context->options.SetUrl(newUrl);
+    context->options.SetUrl(newUrl);
     NETSTACK_LOGD("RequestContext::ApplyRequest: updated URL = %{public}s", newUrl.c_str());
 
     napi_value newHeadObj = NapiUtils::GetNamedProperty(env, handle->reqContext, "header");
@@ -148,26 +200,26 @@ void HttpInterceptor::ApplyContinueInitialRequestInterceptor(napi_env env, Initi
         for (const auto &key : NapiUtils::GetPropertyNames(env, newHeadObj)) {
             std::string value =
                 NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, newHeadObj, key.c_str()));
-            handle->context->options.SetHeader(key, value);
+            context->options.SetHeader(key, value);
             NETSTACK_LOGD("Updated header: %{public}s", key.c_str());
         }
     }
 
     napi_value bodyValue = NapiUtils::GetNamedProperty(env, handle->reqContext, "body");
     if (bodyValue == nullptr) {
-        handle->context->options.ReplaceBody("", 0);
+        context->options.ReplaceBody("", 0);
         NETSTACK_LOGD("Body is null, using empty body");
     } else {
         napi_valuetype bodyType = NapiUtils::GetValueType(env, bodyValue);
         if (bodyType == napi_string) {
             std::string bodyStr = NapiUtils::GetStringFromValueUtf8(env, bodyValue);
-            handle->context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
+            context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
             NETSTACK_LOGD("Updated string body, length=%{public}zu", bodyStr.size());
         } else if (NapiUtils::ValueIsArrayBuffer(env, bodyValue)) {
             size_t bufferLength = 0;
             void *bufferData = NapiUtils::GetInfoFromArrayBufferValue(env, bodyValue, &bufferLength);
             if (bufferData != nullptr && bufferLength > 0) {
-                handle->context->options.ReplaceBody(bufferData, bufferLength);
+                context->options.ReplaceBody(bufferData, bufferLength);
                 NETSTACK_LOGD("Updated array buffer body, length=%{public}zu", bufferLength);
             } else {
                 INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Invalid array buffer data or length");
@@ -183,6 +235,10 @@ void HttpInterceptor::ApplyContinueInitialRequestInterceptor(napi_env env, Initi
 
 void HttpInterceptor::ApplyBlockInitialRequestInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("INITIAL_REQUEST_BLOCK");
     napi_value resContext = handle->resContext;
 
@@ -195,31 +251,31 @@ void HttpInterceptor::ApplyBlockInitialRequestInterceptor(napi_env env, InitialR
                 headerRawStr += HttpConstant::HTTP_RESPONSE_HEADER_SEPARATOR;
             }
         }
-        handle->context->response.SetRawHeader(headerRawStr);
+        context->response.SetRawHeader(headerRawStr);
         NETSTACK_LOGD("Set raw header, length=%{public}zu", headerRawStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, resContext, "responseCode")) {
         uint32_t code =
             NapiUtils::GetUint32FromValue(env, NapiUtils::GetNamedProperty(env, resContext, "responseCode"));
-        handle->context->response.SetResponseCode(code);
+        context->response.SetResponseCode(code);
         NETSTACK_LOGD("Set response code: %{public}u", code);
     }
 
     if (NapiUtils::HasNamedProperty(env, resContext, "result")) {
         std::string result =
             NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, resContext, "result"));
-        handle->context->response.SetResult(result);
+        context->response.SetResult(result);
         NETSTACK_LOGD("Set response result, length=%{public}zu", result.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, resContext, "cookies")) {
         std::string cookies =
             NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, resContext, "cookies"));
-        handle->context->response.SetCookies(cookies);
+        context->response.SetCookies(cookies);
     }
 
-    handle->context->response.ParseHeaders();
+    context->response.ParseHeaders();
     NETSTACK_LOGD("Parsed response headers");
     INTERCEPTOR_TRACE_END("INITIAL_REQUEST", "BLOCK");
     handle->block();
@@ -265,79 +321,115 @@ napi_value HttpInterceptor::OnResolveInitialRequestInterceptor(napi_env env, nap
 {
     NETSTACK_LOGD("RequestContext::onResolve: start");
 
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<InitialRequestInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
+    auto handle = GetInterceptorHandleFromCallback<InitialRequestInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        return nullptr;
+    }
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool result = (argc > 0) ? NapiUtils::GetBooleanFromValue(env, args[0]) : false;
     if (result) {
-        ApplyContinueInitialRequestInterceptor(env, handle);
+        ApplyContinueInitialRequestInterceptor(env, handle.get());
     } else {
-        ApplyBlockInitialRequestInterceptor(env, handle);
+        ApplyBlockInitialRequestInterceptor(env, handle.get());
     }
-    delete handle;
     return nullptr;
 }
 
 napi_value HttpInterceptor::OnRejectInitialRequestInterceptor(napi_env env, napi_callback_info info)
 {
     INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "interceptor promise rejected");
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<InitialRequestInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
-    handle->after();
-    delete handle;
+    auto handle = GetInterceptorHandleFromCallback<InitialRequestInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context != nullptr) {
+        handle->after();
+    }
     return nullptr;
 }
 
 void HttpInterceptor::HandlePromiseThenInitialRequestInterceptor(
-    napi_env env, InitialRequestInterceptorHandle *handle, napi_value promise)
+    napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle, napi_value promise)
 {
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
     napi_value thenFunc = NapiUtils::GetNamedProperty(env, promise, "then");
-    if (thenFunc == nullptr) {
+    if (thenFunc == nullptr || NapiUtils::GetValueType(env, thenFunc) != napi_function) {
         INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Promise.then is not a function");
-        delete handle;
+        settleFailure();
         return;
     }
 
-    napi_value onResolve = NapiUtils::CreateFunction(env, "onResolve", OnResolveInitialRequestInterceptor, handle);
-    napi_value onReject = NapiUtils::CreateFunction(env, "onReject", OnRejectInitialRequestInterceptor, handle);
+    napi_value onResolve = CreateInterceptorCallbackFunction(
+        env, "onResolve", OnResolveInitialRequestInterceptor, handle);
+    napi_value onReject = CreateInterceptorCallbackFunction(
+        env, "onReject", OnRejectInitialRequestInterceptor, handle);
+    if (onResolve == nullptr || onReject == nullptr) {
+        INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Failed to create interceptor callbacks");
+        settleFailure();
+        return;
+    }
     napi_value argv1[] = { onResolve, onReject };
     constexpr size_t thenCallArgc = 2;
     napi_value thenResult = NapiUtils::CallFunction(env, promise, thenFunc, thenCallArgc, argv1);
-    if (thenResult == nullptr && !handle->deleted_) {
-        handle->deleted_ = true;
-        handle->after();
-        delete handle;
+    if (thenResult == nullptr) {
+        settleFailure();
     }
 }
 
-void HttpInterceptor::HandlePromiseInitialRequestInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
+void HttpInterceptor::HandlePromiseInitialRequestInterceptor(
+    napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle)
 {
-    auto context = handle->context;
+    if (handle == nullptr) {
+        return;
+    }
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->TrySettle();
+        return;
+    }
 
     auto refIt = context->interceptorRefs_.find("INITIAL_REQUEST");
     if (refIt == context->interceptorRefs_.end()) {
         INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Interceptor reference not found");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value interceptorRef = NapiUtils::GetReference(env, refIt->second);
     if (interceptorRef == nullptr) {
         INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Interceptor reference is null");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -345,8 +437,7 @@ void HttpInterceptor::HandlePromiseInitialRequestInterceptor(napi_env env, Initi
     napi_status status = napi_get_named_property(env, interceptorRef, "interceptorHandle", &interceptorHandle);
     if (status != napi_ok) {
         INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Invalid interceptorHandle");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -354,8 +445,7 @@ void HttpInterceptor::HandlePromiseInitialRequestInterceptor(napi_env env, Initi
     napi_value promise = NapiUtils::CallFunction(env, interceptorRef, interceptorHandle, 2, argv);
     if (promise == nullptr) {
         INTERCEPTOR_TRACE_ERROR("INITIAL_REQUEST", "Interceptor did not return a valid promise");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -367,6 +457,10 @@ void HttpInterceptor::SetInitialRequestInterceptor()
 {
     initialRequestInterceptorCallback_ = [](RequestContext *context, std::function<bool()> after,
                                              std::function<void()> block) {
+        auto self = context->weak_from_this().lock();
+        if (self == nullptr) {
+            return;
+        }
         napi_env env = context->GetEnv();
         INTERCEPTOR_TRACE_START("INITIAL_REQUEST");
 
@@ -382,8 +476,8 @@ void HttpInterceptor::SetInitialRequestInterceptor()
             return;
         }
 
-        auto *handle =
-            new InitialRequestInterceptorHandle { std::move(after), context, std::move(block), reqContext, resContext };
+        auto handle = std::make_shared<InitialRequestInterceptorHandle>(
+            context->weak_from_this(), std::move(after), std::move(block), reqContext, resContext);
         HandlePromiseInitialRequestInterceptor(env, handle);
     };
 }
@@ -391,6 +485,10 @@ void HttpInterceptor::SetInitialRequestInterceptor()
 // RedirectionInterceptor
 void HttpInterceptor::ApplyContinueRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("REDIRECTION_CONTINUE");
     auto handleInfo = handle->handleInfo;
     auto urlValue = NapiUtils::GetNamedProperty(env, handle->reqContext, "url");
@@ -405,7 +503,7 @@ void HttpInterceptor::ApplyContinueRedirectionInterceptor(napi_env env, Redirect
         for (const auto &key : NapiUtils::GetPropertyNames(env, newHeadObj)) {
             std::string value =
                 NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, newHeadObj, key.c_str()));
-            handle->context->options.SetHeader(key, value);
+            context->options.SetHeader(key, value);
             NETSTACK_LOGD("Updated header: %{public}s", key.c_str());
         }
     }
@@ -415,13 +513,13 @@ void HttpInterceptor::ApplyContinueRedirectionInterceptor(napi_env env, Redirect
         napi_valuetype bodyType = NapiUtils::GetValueType(env, bodyValue);
         if (bodyType == napi_string) {
             std::string bodyStr = NapiUtils::GetStringFromValueUtf8(env, bodyValue);
-            handle->context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
+            context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
             NETSTACK_LOGD("updated string body, length=%{public}zu", bodyStr.size());
         } else if (NapiUtils::ValueIsArrayBuffer(env, bodyValue)) {
             size_t bufferLength = 0;
             void *bufferData = NapiUtils::GetInfoFromArrayBufferValue(env, bodyValue, &bufferLength);
             if (bufferData != nullptr && bufferLength > 0) {
-                handle->context->options.ReplaceBody(bufferData, bufferLength);
+                context->options.ReplaceBody(bufferData, bufferLength);
                 NETSTACK_LOGD("updated array buffer body, length=%{public}zu", bufferLength);
             } else {
                 INTERCEPTOR_TRACE_ERROR("REDIRECTION", "invalid array buffer data or length");
@@ -431,7 +529,7 @@ void HttpInterceptor::ApplyContinueRedirectionInterceptor(napi_env env, Redirect
         }
     } else {
         NETSTACK_LOGD("body is null, using empty body");
-        handle->context->options.ReplaceBody("", 0);
+        context->options.ReplaceBody("", 0);
     }
     INTERCEPTOR_TRACE_END("REDIRECTION", "CONTINUE");
     handle->handleRedirect();
@@ -439,36 +537,40 @@ void HttpInterceptor::ApplyContinueRedirectionInterceptor(napi_env env, Redirect
 
 void HttpInterceptor::ApplyBlockRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("REDIRECTION_BLOCK");
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "header")) {
         napi_value headerValue = NapiUtils::GetNamedProperty(env, handle->resContext, "header");
         std::string headerRawStr = NapiUtils::GetStringFromValueUtf8(env, headerValue);
-        handle->context->response.SetRawHeader(headerRawStr);
+        context->response.SetRawHeader(headerRawStr);
         NETSTACK_LOGD("Set raw header, length=%{public}zu", headerRawStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "responseCode")) {
         napi_value codeValue = NapiUtils::GetNamedProperty(env, handle->resContext, "responseCode");
         uint32_t responseCode = NapiUtils::GetUint32FromValue(env, codeValue);
-        handle->context->response.SetResponseCode(responseCode);
-        handle->context->response.isApplyBlockRedirectionInterceptor_ = true;
+        context->response.SetResponseCode(responseCode);
+        context->response.isApplyBlockRedirectionInterceptor_ = true;
         NETSTACK_LOGD("Set response code: %{public}u", responseCode);
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "result")) {
         napi_value resultValue = NapiUtils::GetNamedProperty(env, handle->resContext, "result");
         std::string resultStr = NapiUtils::GetStringFromValueUtf8(env, resultValue);
-        handle->context->response.SetResult(resultStr);
+        context->response.SetResult(resultStr);
         NETSTACK_LOGD("Set response result, length=%{public}zu", resultStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "cookies")) {
         napi_value cookiesValue = NapiUtils::GetNamedProperty(env, handle->resContext, "cookies");
         std::string cookiesStr = NapiUtils::GetStringFromValueUtf8(env, cookiesValue);
-        handle->context->response.SetCookies(cookiesStr);
+        context->response.SetCookies(cookiesStr);
     }
 
-    handle->context->response.ParseHeaders();
+    context->response.ParseHeaders();
     NETSTACK_LOGD("Parsed response headers");
     INTERCEPTOR_TRACE_END("REDIRECTION", "BLOCK");
     handle->handleCompletion();
@@ -534,86 +636,121 @@ napi_value HttpInterceptor::OnResolveRedirectionInterceptor(napi_env env, napi_c
 {
     NETSTACK_LOGD("RequestContext::onResolve: start");
 
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<RedirectionInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
+    auto handle = GetInterceptorHandleFromCallback<RedirectionInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->ReleaseHandleInfo();
+        return nullptr;
+    }
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool result = (argc > 0) ? NapiUtils::GetBooleanFromValue(env, args[0]) : false;
     if (result) {
-        ApplyContinueRedirectionInterceptor(env, handle);
+        ApplyContinueRedirectionInterceptor(env, handle.get());
     } else {
-        ApplyBlockRedirectionInterceptor(env, handle);
+        ApplyBlockRedirectionInterceptor(env, handle.get());
     }
-    delete handle->handleInfo;
-    delete handle;
+    handle->ReleaseHandleInfo();
     return nullptr;
 }
 
 napi_value HttpInterceptor::OnRejectRedirectionInterceptor(napi_env env, napi_callback_info info)
 {
     INTERCEPTOR_TRACE_ERROR("REDIRECTION", "interceptor promise rejected");
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<RedirectionInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
-    handle->handleCompletion();
-    delete handle->handleInfo;
-    delete handle;
+    auto handle = GetInterceptorHandleFromCallback<RedirectionInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context != nullptr) {
+        handle->handleCompletion();
+    }
+    handle->ReleaseHandleInfo();
     return nullptr;
 }
 
 void HttpInterceptor::HandlePromiseThenRedirectionInterceptor(
-    napi_env env, RedirectionInterceptorHandle *handle, napi_value promise)
+    napi_env env, const std::shared_ptr<RedirectionInterceptorHandle> &handle, napi_value promise)
 {
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->handleCompletion();
+        }
+        handle->ReleaseHandleInfo();
+    };
     napi_value thenFunc = NapiUtils::GetNamedProperty(env, promise, "then");
-    if (thenFunc == nullptr) {
+    if (thenFunc == nullptr || NapiUtils::GetValueType(env, thenFunc) != napi_function) {
         INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Promise.then is not a function");
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+        settleFailure();
         return;
     }
 
-    napi_value onResolve = NapiUtils::CreateFunction(env, "onResolve", OnResolveRedirectionInterceptor, handle);
-    napi_value onReject = NapiUtils::CreateFunction(env, "onReject", OnRejectRedirectionInterceptor, handle);
+    napi_value onResolve = CreateInterceptorCallbackFunction(
+        env, "onResolve", OnResolveRedirectionInterceptor, handle);
+    napi_value onReject = CreateInterceptorCallbackFunction(
+        env, "onReject", OnRejectRedirectionInterceptor, handle);
+    if (onResolve == nullptr || onReject == nullptr) {
+        INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Failed to create interceptor callbacks");
+        settleFailure();
+        return;
+    }
     napi_value argv1[] = { onResolve, onReject };
     constexpr size_t thenCallArgc = 2;
     napi_value thenResult = NapiUtils::CallFunction(env, promise, thenFunc, thenCallArgc, argv1);
-    if (thenResult == nullptr && !handle->deleted_) {
-        handle->deleted_ = true;
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+    if (thenResult == nullptr) {
+        settleFailure();
     }
 }
 
-void HttpInterceptor::HandlePromiseRedirectionInterceptor(napi_env env, RedirectionInterceptorHandle *handle)
+void HttpInterceptor::HandlePromiseRedirectionInterceptor(
+    napi_env env, const std::shared_ptr<RedirectionInterceptorHandle> &handle)
 {
-    auto context = handle->context;
+    if (handle == nullptr) {
+        return;
+    }
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->handleCompletion();
+        }
+        handle->ReleaseHandleInfo();
+    };
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->TrySettle();
+        handle->ReleaseHandleInfo();
+        return;
+    }
 
     auto refIt = context->interceptorRefs_.find("REDIRECTION");
     if (refIt == context->interceptorRefs_.end()) {
         INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Interceptor reference not found");
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value interceptorRef = NapiUtils::GetReference(env, refIt->second);
     if (interceptorRef == nullptr) {
         INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Interceptor reference is null");
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -621,18 +758,14 @@ void HttpInterceptor::HandlePromiseRedirectionInterceptor(napi_env env, Redirect
     napi_status status = napi_get_named_property(env, interceptorRef, "interceptorHandle", &interceptorHandle);
     if (status != napi_ok) {
         INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Invalid interceptorHandle");
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value argv[] = { handle->reqContext, handle->resContext };
     napi_value promise = NapiUtils::CallFunction(env, interceptorRef, interceptorHandle, 2, argv);
     if (promise == nullptr) {
         INTERCEPTOR_TRACE_ERROR("REDIRECTION", "Interceptor did not return a valid promise");
-        handle->handleCompletion();
-        delete handle->handleInfo;
-        delete handle;
+        settleFailure();
         return;
     }
     HandlePromiseThenRedirectionInterceptor(env, handle, promise);
@@ -644,6 +777,11 @@ void HttpInterceptor::SetRedirectionInterceptor()
     redirectionInterceptorCallback_ = [](RequestContext *context, std::function<void()> handleRedirect,
                                           std::function<void()> handleCompletion,
                                           HttpOverCurl::RedirectionInterceptorInfo *handleInfo) {
+        auto self = context->weak_from_this().lock();
+        if (self == nullptr) {
+            delete handleInfo;
+            return;
+        }
         napi_env env = context->GetEnv();
         INTERCEPTOR_TRACE_START("REDIRECTION");
 
@@ -660,9 +798,9 @@ void HttpInterceptor::SetRedirectionInterceptor()
             delete handleInfo;
             return;
         }
-        auto *handle = new RedirectionInterceptorHandle { std::move(handleRedirect), std::move(handleCompletion),
-            handleInfo, reqContext, resContext };
-        handle->context = context;
+        auto handle = std::make_shared<RedirectionInterceptorHandle>(
+            context->weak_from_this(), std::move(handleRedirect), std::move(handleCompletion), handleInfo,
+            reqContext, resContext);
         HandlePromiseRedirectionInterceptor(env, handle);
     };
 }
@@ -670,10 +808,14 @@ void HttpInterceptor::SetRedirectionInterceptor()
 // FinalResponseInterceptor
 void HttpInterceptor::ApplyContinueFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("FINAL_RESPONSE_CONTINUE");
     auto newUrl = NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, handle->reqContext, "url"));
     NETSTACK_LOGD("finalResponseInterceptor updated url:%{public}s", newUrl.c_str());
-    handle->context->options.SetUrl(newUrl);
+    context->options.SetUrl(newUrl);
 
     napi_value newHeadObj = NapiUtils::GetNamedProperty(env, handle->reqContext, "header");
     if (newHeadObj != nullptr) {
@@ -681,7 +823,7 @@ void HttpInterceptor::ApplyContinueFinalResponseInterceptor(napi_env env, FinalR
         for (const auto &key : headerKeys) {
             std::string value =
                 NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, newHeadObj, key.c_str()));
-            handle->context->options.SetHeader(key, value);
+            context->options.SetHeader(key, value);
             NETSTACK_LOGD("Updated header: %{public}s", key.c_str());
         }
     }
@@ -691,13 +833,13 @@ void HttpInterceptor::ApplyContinueFinalResponseInterceptor(napi_env env, FinalR
         napi_valuetype bodyType = NapiUtils::GetValueType(env, bodyValue);
         if (bodyType == napi_string) {
             std::string bodyStr = NapiUtils::GetStringFromValueUtf8(env, bodyValue);
-            handle->context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
+            context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
             NETSTACK_LOGD("updated string body, length=%{public}zu", bodyStr.size());
         } else if (NapiUtils::ValueIsArrayBuffer(env, bodyValue)) {
             size_t bufferLength = 0;
             void *bufferData = NapiUtils::GetInfoFromArrayBufferValue(env, bodyValue, &bufferLength);
             if (bufferData != nullptr && bufferLength > 0) {
-                handle->context->options.ReplaceBody(bufferData, bufferLength);
+                context->options.ReplaceBody(bufferData, bufferLength);
                 NETSTACK_LOGD("updated array buffer body, length=%{public}zu", bufferLength);
             } else {
                 INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "invalid array buffer data or length");
@@ -707,42 +849,46 @@ void HttpInterceptor::ApplyContinueFinalResponseInterceptor(napi_env env, FinalR
         }
     } else {
         NETSTACK_LOGD("body is null, using empty body");
-        handle->context->options.ReplaceBody("", 0);
+        context->options.ReplaceBody("", 0);
     }
     INTERCEPTOR_TRACE_END("FINAL_RESPONSE", "CONTINUE");
 }
 
 void HttpInterceptor::ApplyBlockFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("FINAL_RESPONSE_BLOCK");
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "header")) {
         napi_value headerValue = NapiUtils::GetNamedProperty(env, handle->resContext, "header");
         std::string headerRawStr = NapiUtils::GetStringFromValueUtf8(env, headerValue);
-        handle->context->response.SetRawHeader(headerRawStr);
+        context->response.SetRawHeader(headerRawStr);
         NETSTACK_LOGD("Set raw header, length=%{public}zu", headerRawStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "responseCode")) {
         napi_value codeValue = NapiUtils::GetNamedProperty(env, handle->resContext, "responseCode");
         uint32_t responseCode = NapiUtils::GetUint32FromValue(env, codeValue);
-        handle->context->response.SetResponseCode(responseCode);
+        context->response.SetResponseCode(responseCode);
         NETSTACK_LOGD("Set response code: %{public}u", responseCode);
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "result")) {
         napi_value resultValue = NapiUtils::GetNamedProperty(env, handle->resContext, "result");
         std::string resultStr = NapiUtils::GetStringFromValueUtf8(env, resultValue);
-        handle->context->response.SetResult(resultStr);
+        context->response.SetResult(resultStr);
         NETSTACK_LOGD("Set response result, length=%{public}zu", resultStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "cookies")) {
         napi_value cookiesValue = NapiUtils::GetNamedProperty(env, handle->resContext, "cookies");
         std::string cookiesStr = NapiUtils::GetStringFromValueUtf8(env, cookiesValue);
-        handle->context->response.SetCookies(cookiesStr);
+        context->response.SetCookies(cookiesStr);
     }
 
-    handle->context->response.ParseHeaders();
+    context->response.ParseHeaders();
     NETSTACK_LOGD("Parsed response headers done");
     INTERCEPTOR_TRACE_END("FINAL_RESPONSE", "BLOCK");
 }
@@ -777,81 +923,116 @@ napi_value HttpInterceptor::OnResolveFinalResponseInterceptor(napi_env env, napi
 {
     NETSTACK_LOGD("RequestContext::onResolve: start");
 
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<FinalResponseInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
+    auto handle = GetInterceptorHandleFromCallback<FinalResponseInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        return nullptr;
+    }
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool result = (argc > 0) ? NapiUtils::GetBooleanFromValue(env, args[0]) : false;
     if (result) {
-        ApplyContinueFinalResponseInterceptor(env, handle);
+        ApplyContinueFinalResponseInterceptor(env, handle.get());
     } else {
-        ApplyBlockFinalResponseInterceptor(env, handle);
+        ApplyBlockFinalResponseInterceptor(env, handle.get());
     }
     handle->after();
-    delete handle;
     return nullptr;
 }
 
 napi_value HttpInterceptor::OnRejectFinalResponseInterceptor(napi_env env, napi_callback_info info)
 {
     INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "interceptor promise rejected");
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<FinalResponseInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
-    handle->after();
-    delete handle;
+    auto handle = GetInterceptorHandleFromCallback<FinalResponseInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context != nullptr) {
+        handle->after();
+    }
     return nullptr;
 }
 
 void HttpInterceptor::HandlePromiseThenFinalResponseInterceptor(
-    napi_env env, FinalResponseInterceptorHandle *handle, napi_value promise)
+    napi_env env, const std::shared_ptr<FinalResponseInterceptorHandle> &handle, napi_value promise)
 {
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
     napi_value thenFunc = NapiUtils::GetNamedProperty(env, promise, "then");
-    if (thenFunc == nullptr) {
+    if (thenFunc == nullptr || NapiUtils::GetValueType(env, thenFunc) != napi_function) {
         INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Promise.then is not a function");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
-    napi_value onResolve = NapiUtils::CreateFunction(env, "onResolve", OnResolveFinalResponseInterceptor, handle);
-    napi_value onReject = NapiUtils::CreateFunction(env, "onReject", OnRejectFinalResponseInterceptor, handle);
+    napi_value onResolve = CreateInterceptorCallbackFunction(
+        env, "onResolve", OnResolveFinalResponseInterceptor, handle);
+    napi_value onReject = CreateInterceptorCallbackFunction(
+        env, "onReject", OnRejectFinalResponseInterceptor, handle);
+    if (onResolve == nullptr || onReject == nullptr) {
+        INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Failed to create interceptor callbacks");
+        settleFailure();
+        return;
+    }
     napi_value argv1[] = { onResolve, onReject };
     constexpr size_t thenCallArgc = 2;
     napi_value thenResult = NapiUtils::CallFunction(env, promise, thenFunc, thenCallArgc, argv1);
-    if (thenResult == nullptr && !handle->deleted_) {
-        handle->deleted_ = true;
-        handle->after();
-        delete handle;
+    if (thenResult == nullptr) {
+        settleFailure();
     }
 }
 
-void HttpInterceptor::HandlePromiseFinalResponseInterceptor(napi_env env, FinalResponseInterceptorHandle *handle)
+void HttpInterceptor::HandlePromiseFinalResponseInterceptor(
+    napi_env env, const std::shared_ptr<FinalResponseInterceptorHandle> &handle)
 {
-    auto context = handle->context;
+    if (handle == nullptr) {
+        return;
+    }
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->TrySettle();
+        return;
+    }
 
     auto refIt = context->interceptorRefs_.find("FINAL_RESPONSE");
     if (refIt == context->interceptorRefs_.end()) {
         INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Interceptor reference not found");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value interceptorRef = NapiUtils::GetReference(env, refIt->second);
     if (interceptorRef == nullptr) {
         INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Interceptor reference is null");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -859,16 +1040,14 @@ void HttpInterceptor::HandlePromiseFinalResponseInterceptor(napi_env env, FinalR
     napi_status status = napi_get_named_property(env, interceptorRef, "interceptorHandle", &interceptorHandle);
     if (status != napi_ok) {
         INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Invalid interceptorHandle");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value argv[] = { handle->reqContext, handle->resContext };
     napi_value promise = NapiUtils::CallFunction(env, interceptorRef, interceptorHandle, 2, argv);
     if (promise == nullptr) {
         INTERCEPTOR_TRACE_ERROR("FINAL_RESPONSE", "Interceptor did not return a valid promise");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -879,6 +1058,10 @@ void HttpInterceptor::HandlePromiseFinalResponseInterceptor(napi_env env, FinalR
 void HttpInterceptor::SetFinalResponseInterceptor()
 {
     finalResponseInterceptorCallback_ = [](RequestContext *context, std::function<void()> after) {
+        auto self = context->weak_from_this().lock();
+        if (self == nullptr) {
+            return;
+        }
         napi_env env = context->GetEnv();
         INTERCEPTOR_TRACE_START("FINAL_RESPONSE");
 
@@ -896,7 +1079,8 @@ void HttpInterceptor::SetFinalResponseInterceptor()
             return;
         }
 
-        auto *handle = new FinalResponseInterceptorHandle { std::move(after), context, reqContext, resContext };
+        auto handle = std::make_shared<FinalResponseInterceptorHandle>(
+            context->weak_from_this(), std::move(after), reqContext, resContext);
 
         HandlePromiseFinalResponseInterceptor(env, handle);
     };
@@ -905,9 +1089,13 @@ void HttpInterceptor::SetFinalResponseInterceptor()
 // CacheCheckedInterceptor
 void HttpInterceptor::ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("READ_CACHE_CONTINUE");
     auto newUrl = NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, handle->reqContext, "url"));
-    handle->context->options.SetUrl(newUrl);
+    context->options.SetUrl(newUrl);
 
     napi_value newHeadObj = NapiUtils::GetNamedProperty(env, handle->reqContext, "header");
     if (newHeadObj != nullptr) {
@@ -915,7 +1103,7 @@ void HttpInterceptor::ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCh
         for (const auto &key : headerKeys) {
             std::string value =
                 NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, newHeadObj, key.c_str()));
-            handle->context->options.SetHeader(key, value);
+            context->options.SetHeader(key, value);
             NETSTACK_LOGD("Updated header: %{public}s", key.c_str());
         }
     }
@@ -925,14 +1113,14 @@ void HttpInterceptor::ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCh
         napi_valuetype bodyType = NapiUtils::GetValueType(env, bodyValue);
         if (bodyType == napi_string) {
             std::string bodyStr = NapiUtils::GetStringFromValueUtf8(env, bodyValue);
-            handle->context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
+            context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
             NETSTACK_LOGD("updated string body, length=%{public}zu", bodyStr.size());
         } else if (NapiUtils::ValueIsArrayBuffer(env, bodyValue)) {
             size_t bufferLength = 0;
             void *bufferData = NapiUtils::GetInfoFromArrayBufferValue(env, bodyValue, &bufferLength);
             if (bufferData != nullptr && bufferLength > 0 &&
-                bufferLength <= handle->context->options.GetMaxLimit()) {
-                handle->context->options.ReplaceBody(bufferData, bufferLength);
+                bufferLength <= context->options.GetMaxLimit()) {
+                context->options.ReplaceBody(bufferData, bufferLength);
                 NETSTACK_LOGD("updated array buffer body, length=%{public}zu", bufferLength);
             } else {
                 INTERCEPTOR_TRACE_ERROR("READ_CACHE", "invalid array buffer data or length");
@@ -942,7 +1130,7 @@ void HttpInterceptor::ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCh
         }
     } else {
         NETSTACK_LOGD("body is null, using empty body");
-        handle->context->options.ReplaceBody("", 0);
+        context->options.ReplaceBody("", 0);
     }
     INTERCEPTOR_TRACE_END("READ_CACHE", "CONTINUE");
     handle->after();
@@ -950,35 +1138,39 @@ void HttpInterceptor::ApplyContinueCacheCheckedInterceptor(napi_env env, CacheCh
 
 void HttpInterceptor::ApplyBlockCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("READ_CACHE_BLOCK");
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "header")) {
         napi_value headerValue = NapiUtils::GetNamedProperty(env, handle->resContext, "header");
         std::string headerRawStr = NapiUtils::GetStringFromValueUtf8(env, headerValue);
-        handle->context->response.SetRawHeader(headerRawStr);
+        context->response.SetRawHeader(headerRawStr);
         NETSTACK_LOGD("Set raw header, length=%{public}zu", headerRawStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "responseCode")) {
         napi_value codeValue = NapiUtils::GetNamedProperty(env, handle->resContext, "responseCode");
         uint32_t responseCode = NapiUtils::GetUint32FromValue(env, codeValue);
-        handle->context->response.SetResponseCode(responseCode);
+        context->response.SetResponseCode(responseCode);
         NETSTACK_LOGD("Set response code: %{public}u", responseCode);
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "result")) {
         napi_value resultValue = NapiUtils::GetNamedProperty(env, handle->resContext, "result");
         std::string resultStr = NapiUtils::GetStringFromValueUtf8(env, resultValue);
-        handle->context->response.SetResult(resultStr);
+        context->response.SetResult(resultStr);
         NETSTACK_LOGD("Set response result, length=%{public}zu", resultStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "cookies")) {
         napi_value cookiesValue = NapiUtils::GetNamedProperty(env, handle->resContext, "cookies");
         std::string cookiesStr = NapiUtils::GetStringFromValueUtf8(env, cookiesValue);
-        handle->context->response.SetCookies(cookiesStr);
+        context->response.SetCookies(cookiesStr);
     }
 
-    handle->context->response.ParseHeaders();
+    context->response.ParseHeaders();
     NETSTACK_LOGD("Parsed response headers");
     INTERCEPTOR_TRACE_END("READ_CACHE", "BLOCK");
     handle->block();
@@ -1018,79 +1210,115 @@ napi_value HttpInterceptor::OnResolveCacheCheckedInterceptor(napi_env env, napi_
 {
     NETSTACK_LOGD("RequestContext::onResolve: start");
 
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<CacheCheckedInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
+    auto handle = GetInterceptorHandleFromCallback<CacheCheckedInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        return nullptr;
+    }
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool result = (argc > 0) ? NapiUtils::GetBooleanFromValue(env, args[0]) : false;
     if (result) {
-        ApplyContinueCacheCheckedInterceptor(env, handle);
+        ApplyContinueCacheCheckedInterceptor(env, handle.get());
     } else {
-        ApplyBlockCacheCheckedInterceptor(env, handle);
+        ApplyBlockCacheCheckedInterceptor(env, handle.get());
     }
-    delete handle;
     return nullptr;
 }
 
 napi_value HttpInterceptor::OnRejectCacheCheckedInterceptor(napi_env env, napi_callback_info info)
 {
     INTERCEPTOR_TRACE_ERROR("READ_CACHE", "interceptor promise rejected");
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<CacheCheckedInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
-    handle->after();
-    delete handle;
+    auto handle = GetInterceptorHandleFromCallback<CacheCheckedInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context != nullptr) {
+        handle->after();
+    }
     return nullptr;
 }
 
 void HttpInterceptor::HandlePromiseThenCacheCheckedInterceptor(
-    napi_env env, CacheCheckedInterceptorHandle *handle, napi_value promise)
+    napi_env env, const std::shared_ptr<CacheCheckedInterceptorHandle> &handle, napi_value promise)
 {
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
     napi_value thenFunc = NapiUtils::GetNamedProperty(env, promise, "then");
-    if (thenFunc == nullptr) {
+    if (thenFunc == nullptr || NapiUtils::GetValueType(env, thenFunc) != napi_function) {
         INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Promise.then is not a function");
-        delete handle;
+        settleFailure();
         return;
     }
-    napi_value onResolve = NapiUtils::CreateFunction(env, "onResolve", OnResolveCacheCheckedInterceptor, handle);
-    napi_value onReject = NapiUtils::CreateFunction(env, "onReject", OnRejectCacheCheckedInterceptor, handle);
+    napi_value onResolve = CreateInterceptorCallbackFunction(
+        env, "onResolve", OnResolveCacheCheckedInterceptor, handle);
+    napi_value onReject = CreateInterceptorCallbackFunction(
+        env, "onReject", OnRejectCacheCheckedInterceptor, handle);
+    if (onResolve == nullptr || onReject == nullptr) {
+        INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Failed to create interceptor callbacks");
+        settleFailure();
+        return;
+    }
 
     napi_value argv1[] = { onResolve, onReject };
     constexpr size_t thenCallArgc = 2;
     napi_value thenResult = NapiUtils::CallFunction(env, promise, thenFunc, thenCallArgc, argv1);
-    if (thenResult == nullptr && !handle->deleted_) {
-        handle->deleted_ = true;
-        handle->after();
-        delete handle;
+    if (thenResult == nullptr) {
+        settleFailure();
     }
 }
 
-void HttpInterceptor::HandlePromiseCacheCheckedInterceptor(napi_env env, CacheCheckedInterceptorHandle *handle)
+void HttpInterceptor::HandlePromiseCacheCheckedInterceptor(
+    napi_env env, const std::shared_ptr<CacheCheckedInterceptorHandle> &handle)
 {
-    auto context = handle->context;
+    if (handle == nullptr) {
+        return;
+    }
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->TrySettle();
+        return;
+    }
 
     auto refIt = context->interceptorRefs_.find("READ_CACHE");
     if (refIt == context->interceptorRefs_.end()) {
         INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Interceptor reference not found");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value interceptorRef = NapiUtils::GetReference(env, refIt->second);
     if (interceptorRef == nullptr) {
         INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Interceptor reference is null");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -1098,16 +1326,14 @@ void HttpInterceptor::HandlePromiseCacheCheckedInterceptor(napi_env env, CacheCh
     napi_status status = napi_get_named_property(env, interceptorRef, "interceptorHandle", &interceptorHandle);
     if (status != napi_ok) {
         INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Invalid interceptorHandle");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value argv[] = { handle->reqContext, handle->resContext };
     napi_value promise = NapiUtils::CallFunction(env, interceptorRef, interceptorHandle, 2, argv);
     if (promise == nullptr) {
         INTERCEPTOR_TRACE_ERROR("READ_CACHE", "Interceptor did not return a valid promise");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     HandlePromiseThenCacheCheckedInterceptor(env, handle, promise);
@@ -1118,6 +1344,10 @@ void HttpInterceptor::SetCacheCheckedInterceptor()
 {
     cacheCheckedInterceptorCallback_ = [](RequestContext *context, std::function<bool()> after,
                                            std::function<void()> block) {
+        auto self = context->weak_from_this().lock();
+        if (self == nullptr) {
+            return;
+        }
         napi_env env = context->GetEnv();
         INTERCEPTOR_TRACE_START("READ_CACHE");
 
@@ -1133,8 +1363,8 @@ void HttpInterceptor::SetCacheCheckedInterceptor()
             return;
         }
 
-        auto *handle =
-            new CacheCheckedInterceptorHandle { std::move(after), context, std::move(block), reqContext, resContext };
+        auto handle = std::make_shared<CacheCheckedInterceptorHandle>(
+            context->weak_from_this(), std::move(after), std::move(block), reqContext, resContext);
 
         HandlePromiseCacheCheckedInterceptor(env, handle);
     };
@@ -1171,14 +1401,18 @@ std::string HttpInterceptor::BuildHeaderLine(const std::string &key, const std::
 // ConnectNetworkInterceptor
 void HttpInterceptor::ApplyContinueConnectNetworkInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("CONNECT_NETWORK_CONTINUE");
-    CURL *easyHander = handle->context->GetCurlHandle();
+    CURL *easyHander = context->GetCurlHandle();
     if (easyHander == nullptr) {
         return;
     }
     auto newUrl = NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, handle->reqContext, "url"));
     curl_easy_setopt(easyHander, CURLOPT_URL, newUrl.c_str());
-    handle->context->options.SetUrl(newUrl);
+    context->options.SetUrl(newUrl);
 
     napi_value newHeadObj = NapiUtils::GetNamedProperty(env, handle->reqContext, "header");
     if (newHeadObj != nullptr) {
@@ -1189,9 +1423,9 @@ void HttpInterceptor::ApplyContinueConnectNetworkInterceptor(napi_env env, Initi
                 NapiUtils::GetStringFromValueUtf8(env, NapiUtils::GetNamedProperty(env, newHeadObj, key.c_str()));
             std::string headerLine = BuildHeaderLine(key, value);
             headers = curl_slist_append(headers, headerLine.c_str());
-            handle->context->options.SetHeader(key, value);
+            context->options.SetHeader(key, value);
         }
-        handle->context->SetCurlHeaderList(headers);
+        context->SetCurlHeaderList(headers);
         curl_easy_setopt(easyHander, CURLOPT_HTTPHEADER, headers);
     }
 
@@ -1200,15 +1434,15 @@ void HttpInterceptor::ApplyContinueConnectNetworkInterceptor(napi_env env, Initi
         napi_valuetype bodyType = NapiUtils::GetValueType(env, bodyValue);
         if (bodyType == napi_string) {
             std::string bodyStr = NapiUtils::GetStringFromValueUtf8(env, bodyValue);
-            handle->context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
-            ApplyBodyToCurlHandle(easyHander, handle->context);
-            NETSTACK_LOGD("updated string body, length=%{public}zu", handle->context->options.GetBody().size());
+            context->options.ReplaceBody(bodyStr.data(), bodyStr.size());
+            ApplyBodyToCurlHandle(easyHander, context.get());
+            NETSTACK_LOGD("updated string body, length=%{public}zu", context->options.GetBody().size());
         } else if (NapiUtils::ValueIsArrayBuffer(env, bodyValue)) {
             size_t bufferLength = 0;
             void *bufferData = NapiUtils::GetInfoFromArrayBufferValue(env, bodyValue, &bufferLength);
             if (bufferData != nullptr && bufferLength > 0) {
-                handle->context->options.ReplaceBody(bufferData, bufferLength);
-                ApplyBodyToCurlHandle(easyHander, handle->context);
+                context->options.ReplaceBody(bufferData, bufferLength);
+                ApplyBodyToCurlHandle(easyHander, context.get());
             } else {
                 INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "invalid array buffer data or length");
             }
@@ -1216,8 +1450,8 @@ void HttpInterceptor::ApplyContinueConnectNetworkInterceptor(napi_env env, Initi
             INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "unsupported body type");
         }
     } else {
-        handle->context->options.ReplaceBody("", 0);
-        ApplyBodyToCurlHandle(easyHander, handle->context);
+        context->options.ReplaceBody("", 0);
+        ApplyBodyToCurlHandle(easyHander, context.get());
     }
     INTERCEPTOR_TRACE_END("CONNECT_NETWORK", "CONTINUE");
     handle->after();
@@ -1225,35 +1459,39 @@ void HttpInterceptor::ApplyContinueConnectNetworkInterceptor(napi_env env, Initi
 
 void HttpInterceptor::ApplyBlockConnectNetworkInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
 {
+    auto context = handle != nullptr ? handle->LockContext() : nullptr;
+    if (context == nullptr) {
+        return;
+    }
     INTERCEPTOR_TRACE_START("CONNECT_NETWORK_BLOCK");
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "header")) {
         napi_value headerValue = NapiUtils::GetNamedProperty(env, handle->resContext, "header");
         std::string headerRawStr = NapiUtils::GetStringFromValueUtf8(env, headerValue);
-        handle->context->response.SetRawHeader(headerRawStr);
+        context->response.SetRawHeader(headerRawStr);
         NETSTACK_LOGD("Set raw header, length=%{public}zu", headerRawStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "responseCode")) {
         napi_value codeValue = NapiUtils::GetNamedProperty(env, handle->resContext, "responseCode");
         uint32_t responseCode = NapiUtils::GetUint32FromValue(env, codeValue);
-        handle->context->response.SetResponseCode(responseCode);
+        context->response.SetResponseCode(responseCode);
         NETSTACK_LOGD("Set response code: %{public}u", responseCode);
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "result")) {
         napi_value resultValue = NapiUtils::GetNamedProperty(env, handle->resContext, "result");
         std::string resultStr = NapiUtils::GetStringFromValueUtf8(env, resultValue);
-        handle->context->response.SetResult(resultStr);
+        context->response.SetResult(resultStr);
         NETSTACK_LOGD("Set response result, length=%{public}zu", resultStr.size());
     }
 
     if (NapiUtils::HasNamedProperty(env, handle->resContext, "cookies")) {
         napi_value cookiesValue = NapiUtils::GetNamedProperty(env, handle->resContext, "cookies");
         std::string cookiesStr = NapiUtils::GetStringFromValueUtf8(env, cookiesValue);
-        handle->context->response.SetCookies(cookiesStr);
+        context->response.SetCookies(cookiesStr);
     }
 
-    handle->context->response.ParseHeaders();
+    context->response.ParseHeaders();
     NETSTACK_LOGD("Parsed response headers");
 
     INTERCEPTOR_TRACE_END("CONNECT_NETWORK", "BLOCK");
@@ -1294,80 +1532,115 @@ napi_value HttpInterceptor::OnResolveConnectNetworkInterceptor(napi_env env, nap
 {
     NETSTACK_LOGD("RequestContext::onResolve: start");
 
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<InitialRequestInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
+    auto handle = GetInterceptorHandleFromCallback<InitialRequestInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        return nullptr;
+    }
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool result = (argc > 0) ? NapiUtils::GetBooleanFromValue(env, args[0]) : false;
     if (result) {
-        ApplyContinueConnectNetworkInterceptor(env, handle);
+        ApplyContinueConnectNetworkInterceptor(env, handle.get());
     } else {
-        ApplyBlockConnectNetworkInterceptor(env, handle);
+        ApplyBlockConnectNetworkInterceptor(env, handle.get());
     }
-    delete handle;
     return nullptr;
 }
 
 napi_value HttpInterceptor::OnRejectConnectNetworkInterceptor(napi_env env, napi_callback_info info)
 {
     INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "interceptor promise rejected");
-    void *data;
-    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
-    auto *handle = static_cast<InitialRequestInterceptorHandle *>(data);
-    if (handle == nullptr || handle->deleted_) {
+    void *data = nullptr;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) != napi_ok) {
         return nullptr;
     }
-    handle->deleted_ = true;
-    handle->after();
-    delete handle;
+    auto handle = GetInterceptorHandleFromCallback<InitialRequestInterceptorHandle>(data);
+    if (handle == nullptr || !handle->TrySettle()) {
+        return nullptr;
+    }
+    auto context = handle->LockContext();
+    if (context != nullptr) {
+        handle->after();
+    }
     return nullptr;
 }
 
 void HttpInterceptor::HandlePromiseThenConnectNetworkInterceptor(
-    napi_env env, InitialRequestInterceptorHandle *handle, napi_value promise)
+    napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle, napi_value promise)
 {
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
     napi_value thenFunc = NapiUtils::GetNamedProperty(env, promise, "then");
-    if (thenFunc == nullptr) {
+    if (thenFunc == nullptr || NapiUtils::GetValueType(env, thenFunc) != napi_function) {
         INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Promise.then is not a function");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
-    napi_value onResolve = NapiUtils::CreateFunction(env, "onResolve", OnResolveConnectNetworkInterceptor, handle);
-    napi_value onReject = NapiUtils::CreateFunction(env, "onReject", OnRejectConnectNetworkInterceptor, handle);
+    napi_value onResolve = CreateInterceptorCallbackFunction(
+        env, "onResolve", OnResolveConnectNetworkInterceptor, handle);
+    napi_value onReject = CreateInterceptorCallbackFunction(
+        env, "onReject", OnRejectConnectNetworkInterceptor, handle);
+    if (onResolve == nullptr || onReject == nullptr) {
+        INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Failed to create interceptor callbacks");
+        settleFailure();
+        return;
+    }
     napi_value argv1[] = { onResolve, onReject };
     constexpr size_t thenCallArgc = 2;
     napi_value thenResult = NapiUtils::CallFunction(env, promise, thenFunc, thenCallArgc, argv1);
-    if (thenResult == nullptr && !handle->deleted_) {
-        handle->deleted_ = true;
-        handle->after();
-        delete handle;
+    if (thenResult == nullptr) {
+        settleFailure();
     }
 }
 
-void HttpInterceptor::HandlePromiseConnectNetworkInterceptor(napi_env env, InitialRequestInterceptorHandle *handle)
+void HttpInterceptor::HandlePromiseConnectNetworkInterceptor(
+    napi_env env, const std::shared_ptr<InitialRequestInterceptorHandle> &handle)
 {
-    auto context = handle->context;
+    if (handle == nullptr) {
+        return;
+    }
+    auto settleFailure = [&handle]() {
+        if (handle == nullptr || !handle->TrySettle()) {
+            return;
+        }
+        auto context = handle->LockContext();
+        if (context != nullptr) {
+            handle->after();
+        }
+    };
+    auto context = handle->LockContext();
+    if (context == nullptr) {
+        handle->TrySettle();
+        return;
+    }
 
     auto refIt = context->interceptorRefs_.find("CONNECT_NETWORK");
     if (refIt == context->interceptorRefs_.end()) {
         INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Interceptor reference not found");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value interceptorRef = NapiUtils::GetReference(env, refIt->second);
     if (interceptorRef == nullptr) {
         INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Interceptor reference is null");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
 
@@ -1375,16 +1648,14 @@ void HttpInterceptor::HandlePromiseConnectNetworkInterceptor(napi_env env, Initi
     napi_status status = napi_get_named_property(env, interceptorRef, "interceptorHandle", &interceptorHandle);
     if (status != napi_ok) {
         INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Invalid interceptorHandle");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     napi_value argv[] = { handle->reqContext, handle->resContext };
     napi_value promise = NapiUtils::CallFunction(env, interceptorRef, interceptorHandle, 2, argv);
     if (promise == nullptr) {
         INTERCEPTOR_TRACE_ERROR("CONNECT_NETWORK", "Interceptor did not return a valid promise");
-        handle->after();
-        delete handle;
+        settleFailure();
         return;
     }
     HandlePromiseThenConnectNetworkInterceptor(env, handle, promise);
@@ -1395,6 +1666,10 @@ void HttpInterceptor::SetConnectNetworkInterceptor()
 {
     connectNetworkInterceptorCallback_ = [](RequestContext *context, std::function<bool()> after,
                                              std::function<void()> block) {
+        auto self = context->weak_from_this().lock();
+        if (self == nullptr) {
+            return;
+        }
         napi_env env = context->GetEnv();
         INTERCEPTOR_TRACE_START("CONNECT_NETWORK");
 
@@ -1410,8 +1685,8 @@ void HttpInterceptor::SetConnectNetworkInterceptor()
             return;
         }
 
-        auto *handle =
-            new InitialRequestInterceptorHandle { std::move(after), context, std::move(block), reqContext, resContext };
+        auto handle = std::make_shared<InitialRequestInterceptorHandle>(
+            context->weak_from_this(), std::move(after), std::move(block), reqContext, resContext);
 
         HandlePromiseConnectNetworkInterceptor(env, handle);
     };

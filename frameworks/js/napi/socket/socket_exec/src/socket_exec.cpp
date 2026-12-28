@@ -202,14 +202,20 @@ napi_value NewInstanceWithConstructor(napi_env env, napi_callback_info info, nap
     }
     auto manager = std::make_shared<EventManager>();
     *sharedManager = manager;
+    manager->SetData(reinterpret_cast<void *>(counter));
+    napi_status wrapStatus =
+        napi_wrap(env, result, reinterpret_cast<void *>(sharedManager), TcpServerConnectionFinalize, nullptr, nullptr);
+    if (wrapStatus != napi_ok) {
+        NETSTACK_LOGE("napi_wrap failed, status: %{public}d", wrapStatus);
+        delete sharedManager;
+        return result;
+    }
+    ModuleTemplate::SetWrappedObjectTypeTag(env, result, ModuleTemplate::WrappedObjectType::SHARED_MANAGER);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_clientEventManagers.insert(std::pair<int32_t, std::shared_ptr<EventManager>>(counter, manager));
         g_cv.notify_one();
     }
-
-    manager->SetData(reinterpret_cast<void *>(counter));
-    napi_wrap(env, result, reinterpret_cast<void *>(sharedManager), TcpServerConnectionFinalize, nullptr, nullptr);
     return result;
 } // namespace OHOS::NetStack::Socket::SocketExec
 

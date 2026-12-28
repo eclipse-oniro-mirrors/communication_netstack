@@ -16,6 +16,7 @@
 #include "module_template.h"
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -36,6 +37,95 @@ static constexpr const char *INTERFACE_WEB_SOCKET = "WebSocket";
 static constexpr const char *INTERFACE_HTTP_REQUEST = "OHOS_NET_HTTP_HttpRequest";
 static constexpr const char *INTERFACE_WEB_SOCKET_SERVER = "WebSocketServer";
 static constexpr const char *EVENT_MANAGER = "EVENT_MANAGER";
+
+namespace {
+// Use a non-enumerable own property instead of napi_type_tag_object: the ArkJS
+// implementation of napi_type_tag_object exposes an enumerable BigInt property,
+// which breaks JSON.stringify/Object.keys on wrapped socket and HTTP objects.
+constexpr const char *WRAPPED_OBJECT_TYPE_PROPERTY = "__netstack_wrapped_object_type__";
+constexpr const char *EVENT_MANAGER_WRAPPER_TAG = "netstack.event_manager_wrapper.v1";
+constexpr const char *SHARED_MANAGER_TAG = "netstack.shared_manager.v1";
+constexpr const char *HTTP_INTERCEPTOR_CHAIN_TAG = "netstack.http_interceptor_chain.v1";
+
+const char *GetTypeTagName(WrappedObjectType type)
+{
+    switch (type) {
+        case WrappedObjectType::EVENT_MANAGER_WRAPPER:
+            return EVENT_MANAGER_WRAPPER_TAG;
+        case WrappedObjectType::SHARED_MANAGER:
+            return SHARED_MANAGER_TAG;
+        case WrappedObjectType::HTTP_INTERCEPTOR_CHAIN:
+            return HTTP_INTERCEPTOR_CHAIN_TAG;
+        default:
+            return nullptr;
+    }
+}
+} // namespace
+
+void SetWrappedObjectTypeTag(napi_env env, napi_value value, WrappedObjectType type)
+{
+    const char *tagName = GetTypeTagName(type);
+    if (env == nullptr || value == nullptr || tagName == nullptr) {
+        return;
+    }
+    napi_value tagValue = nullptr;
+    napi_status status = napi_create_string_utf8(env, tagName, NAPI_AUTO_LENGTH, &tagValue);
+    if (status != napi_ok || tagValue == nullptr) {
+        NETSTACK_LOGE("create wrapped object type tag value failed, status: %{public}d", status);
+        return;
+    }
+    napi_property_descriptor descriptor = {};
+    descriptor.utf8name = WRAPPED_OBJECT_TYPE_PROPERTY;
+    descriptor.value = tagValue;
+    descriptor.attributes = napi_default;
+    status = napi_define_properties(env, value, 1, &descriptor);
+    if (status != napi_ok) {
+        NETSTACK_LOGE("set wrapped object type tag failed, status: %{public}d", status);
+    }
+}
+
+bool CheckWrappedObjectTypeTag(napi_env env, napi_value value, WrappedObjectType type)
+{
+    const char *tagName = GetTypeTagName(type);
+    if (env == nullptr || value == nullptr || tagName == nullptr) {
+        return false;
+    }
+    napi_value key = nullptr;
+    napi_status status = napi_create_string_utf8(env, WRAPPED_OBJECT_TYPE_PROPERTY, NAPI_AUTO_LENGTH, &key);
+    if (status != napi_ok || key == nullptr) {
+        return false;
+    }
+    bool hasOwnProperty = false;
+    status = napi_has_own_property(env, value, key, &hasOwnProperty);
+    if (status != napi_ok || !hasOwnProperty) {
+        NETSTACK_LOGE("wrapped object type tag missing, expected type: %{public}d", static_cast<int>(type));
+        return false;
+    }
+    napi_value tagValue = nullptr;
+    status = napi_get_property(env, value, key, &tagValue);
+    if (status != napi_ok || tagValue == nullptr) {
+        return false;
+    }
+    napi_valuetype valueType = napi_undefined;
+    if (napi_typeof(env, tagValue, &valueType) != napi_ok || valueType != napi_string) {
+        NETSTACK_LOGE("wrapped object type tag is not string, expected type: %{public}d", static_cast<int>(type));
+        return false;
+    }
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, tagValue, nullptr, 0, &length) != napi_ok) {
+        return false;
+    }
+    std::string tag(length + 1, '\0');
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, tagValue, &tag[0], tag.size(), &copied) != napi_ok) {
+        return false;
+    }
+    bool matched = copied == std::strlen(tagName) && std::strcmp(tag.c_str(), tagName) == 0;
+    if (!matched) {
+        NETSTACK_LOGE("wrapped object type tag mismatch, expected type: %{public}d", static_cast<int>(type));
+    }
+    return matched;
+}
 
 static void ThrowParseCodeError(napi_env env, bool isThrowBusinessError)
 {
@@ -68,17 +158,18 @@ napi_value OnManagerWrapper(napi_env env, napi_callback_info info, const std::in
 
     EventManagerWrapper *wrapper = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::EVENT_MANAGER_WRAPPER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (wrapper == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = wrapper->sharedManager;
     if (manager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (manager != nullptr) {
@@ -109,12 +200,13 @@ napi_value OnceManagerWrapper(napi_env env, napi_callback_info info, const std::
 
     EventManagerWrapper *wrapper = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::EVENT_MANAGER_WRAPPER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (wrapper == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = wrapper->sharedManager;
@@ -153,17 +245,18 @@ napi_value OffManagerWrapper(napi_env env, napi_callback_info info, const std::i
 
     EventManagerWrapper *wrapper = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&wrapper));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::EVENT_MANAGER_WRAPPER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (wrapper == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = wrapper->sharedManager;
     if (manager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (manager != nullptr) {
@@ -200,17 +293,18 @@ napi_value OnSharedManager(napi_env env, napi_callback_info info, const std::ini
 
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::SHARED_MANAGER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (sharedManager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = *sharedManager;
     if (manager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (manager != nullptr) {
@@ -241,12 +335,13 @@ napi_value OnceSharedManager(napi_env env, napi_callback_info info, const std::i
 
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::SHARED_MANAGER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (sharedManager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = *sharedManager;
@@ -285,17 +380,18 @@ napi_value OffSharedManager(napi_env env, napi_callback_info info, const std::in
 
     std::shared_ptr<EventManager> *sharedManager = nullptr;
     auto napiRet = napi_unwrap(env, thisVal, reinterpret_cast<void **>(&sharedManager));
-    if (napiRet != napi_ok) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+    if (napiRet != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, thisVal, WrappedObjectType::SHARED_MANAGER)) {
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (sharedManager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     auto manager = *sharedManager;
     if (manager == nullptr) {
-        NETSTACK_LOGE("get event manager in napi_unwrap failed, napiRet is %{public}d", napiRet);
+        NETSTACK_LOGE("event manager wrapper invalid: napi_unwrap or type tag check failed, status=%{public}d", napiRet);
         return NapiUtils::GetUndefined(env);
     }
     if (manager != nullptr) {
@@ -414,7 +510,8 @@ napi_value InterceptorChainApply(
 
     EventManagerWrapper *wrapper = nullptr;
     status = napi_unwrap(env, args[0], reinterpret_cast<void **>(&wrapper));
-    if (status != napi_ok) {
+    if (status != napi_ok ||
+        !CheckWrappedObjectTypeTag(env, args[0], WrappedObjectType::EVENT_MANAGER_WRAPPER)) {
         NETSTACK_LOGE("InterceptorChainApply failed to unwrap wrapper, napi_status: %{public}d", status);
         NapiUtils::ThrowError(env, "2300999", "Internal error");
         return NapiUtils::GetBoolean(env, false);
@@ -459,7 +556,19 @@ napi_value NewInstanceWithManagerWrapper(napi_env env, napi_callback_info info, 
         NETSTACK_LOGD("create reference for %{public}s", className.c_str());
         manager->CreateEventReference(env, thisVal);
     }
-    napi_wrap(env, result, reinterpret_cast<void *>(wrapper), finalizer, nullptr, nullptr);
+    napi_status wrapStatus =
+        napi_wrap(env, result, reinterpret_cast<void *>(wrapper), finalizer, nullptr, nullptr);
+    if (wrapStatus != napi_ok) {
+        NETSTACK_LOGE("napi_wrap failed for %{public}s, status: %{public}d", className.c_str(), wrapStatus);
+        if (className == INTERFACE_HTTP_REQUEST || className == INTERFACE_LOCAL_SOCKET ||
+            className == INTERFACE_TLS_SOCKET || className == INTERFACE_WEB_SOCKET ||
+            className == INTERFACE_WEB_SOCKET_SERVER) {
+            manager->DeleteEventReference(env);
+        }
+        delete wrapper;
+        return result;
+    }
+    SetWrappedObjectTypeTag(env, result, WrappedObjectType::EVENT_MANAGER_WRAPPER);
 
     return result;
 }
@@ -519,6 +628,7 @@ napi_value NewInstanceWithSharedManager(napi_env env, napi_callback_info info, c
         delete sharedManager;
         return result;
     }
+    SetWrappedObjectTypeTag(env, result, WrappedObjectType::SHARED_MANAGER);
     napi_set_named_property(env, global, manager->className_.c_str(), result);
     napi_add_env_cleanup_hook(env, CleanUpWithSharedManager, reinterpret_cast<void *>(sharedManager));
     #ifndef CROSS_PLATFORM

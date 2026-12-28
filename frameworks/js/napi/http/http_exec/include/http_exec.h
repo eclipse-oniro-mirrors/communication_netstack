@@ -100,7 +100,10 @@ static constexpr uint32_t SINGLE_CELLULAR_NETWORK_COUNT = 1;
         return;
     }
     context->DeleteReference();
-    delete context;
+    auto self = context->TakeSelfAlive();
+    if (self == nullptr) {
+        delete context;
+    }
 }
 
 class HttpResponseCacheExec final {

@@ -337,6 +337,21 @@ void BaseContext::DeleteReference()
     }
 }
 
+void BaseContext::HoldSelfAlive(const std::shared_ptr<BaseContext> &self)
+{
+    selfAlive_ = self;
+}
+
+void BaseContext::ClearSelfAlive()
+{
+    selfAlive_.reset();
+}
+
+std::shared_ptr<BaseContext> BaseContext::TakeSelfAlive()
+{
+    return std::move(selfAlive_);
+}
+
 void BaseContext::SetReleaseVersion(uint32_t version)
 {
     releaseVersion_ = version;

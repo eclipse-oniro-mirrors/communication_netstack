@@ -44,7 +44,17 @@ static constexpr const char *MSG = "message";
 
 static std::mutex g_mutex;
 static std::map<uint64_t, std::shared_ptr<UvHandlerQueue>> g_handlerQueueMap;
-static const char *const HTTP_UV_SYNC_QUEUE_NAME = "HTTP_UV_SYNC_QUEUE_NAME";
+
+namespace {
+struct UvQueueCleanupData {
+    uint64_t queueId = 0;
+};
+
+struct UvQueueWorkData {
+    napi_env env = nullptr;
+    uint64_t queueId = 0;
+};
+} // namespace
 
 static std::unordered_set<napi_env> unorderedSetEnv;
 static std::mutex mutexForEnv;
@@ -770,48 +780,32 @@ uint64_t CreateUvHandlerQueue(napi_env env)
     uint64_t newId = id++;
     NETSTACK_LOGI("newId = %{public}s, id = %{public}s", std::to_string(newId).c_str(), std::to_string(id).c_str());
 
-    auto global = GetGlobal(env);
-    auto queueWrapper = CreateObject(env);
-    SetNamedProperty(env, global, HTTP_UV_SYNC_QUEUE_NAME, queueWrapper);
+    auto cleanupData = new (std::nothrow) UvQueueCleanupData;
+    if (cleanupData == nullptr) {
+        NETSTACK_LOGE("create uv queue cleanup data failed, skip cleanup hook registration");
+    } else {
+        cleanupData->queueId = newId;
+        napi_status hookStatus = napi_add_env_cleanup_hook(
+            env,
+            [](void *data) {
+                std::unique_ptr<UvQueueCleanupData> cleanupData(static_cast<UvQueueCleanupData *>(data));
+                if (!cleanupData || cleanupData->queueId == 0) {
+                    return;
+                }
+                std::lock_guard lock(g_mutex);
+                g_handlerQueueMap.erase(cleanupData->queueId);
+            },
+            cleanupData);
+        if (hookStatus != napi_ok) {
+            NETSTACK_LOGE("add uv queue cleanup hook failed, status: %{public}d, skip cleanup hook registration",
+                          hookStatus);
+            delete cleanupData;
+        }
+    }
     {
         std::lock_guard lock(g_mutex);
         g_handlerQueueMap.emplace(newId, std::make_shared<UvHandlerQueue>());
     }
-    napi_wrap(
-        env, queueWrapper, reinterpret_cast<void *>(newId),
-        [](napi_env env, void *data, void *) {
-            auto id = reinterpret_cast<uint64_t>(data);
-            std::lock_guard lock(g_mutex);
-            g_handlerQueueMap.erase(id);
-        },
-        nullptr, nullptr);
-    auto envWrapper = new (std::nothrow) napi_env;
-    if (envWrapper == nullptr) {
-        return newId;
-    }
-    *envWrapper = env;
-    napi_add_env_cleanup_hook(
-        env,
-        [](void *data) {
-            auto envWrapper = reinterpret_cast<napi_env *>(data);
-            if (envWrapper == nullptr) {
-                return;
-            }
-            auto env = *envWrapper;
-            delete envWrapper;
-            if (env == nullptr) {
-                return;
-            }
-            auto closeScope = [env](napi_handle_scope scope) { NapiUtils::CloseScope(env, scope); };
-            std::unique_ptr<napi_handle_scope__, decltype(closeScope)> scope(NapiUtils::OpenScope(env), closeScope);
-            auto queueWrapper = NapiUtils::GetValueFromGlobal(env, HTTP_UV_SYNC_QUEUE_NAME);
-            if (queueWrapper == nullptr) {
-                return;
-            }
-            void *result = nullptr;
-            napi_remove_wrap(env, queueWrapper, &result);
-        },
-        envWrapper);
     return newId;
 }
 
@@ -832,34 +826,22 @@ static uv_after_work_cb MakeUvCallback()
         }
         std::unique_ptr<uv_work_t> workHandle(work);
 
-        if (!work->data) {
+        auto workData = static_cast<UvQueueWorkData *>(work->data);
+        if (!workData) {
             return;
         }
-        auto env = reinterpret_cast<napi_env>(work->data);
+        std::unique_ptr<UvQueueWorkData> workDataHandle(workData);
+        auto env = workData->env;
         if (!env) {
             return;
         }
 
         auto closeScope = [env](napi_handle_scope scope) { NapiUtils::CloseScope(env, scope); };
         std::unique_ptr<napi_handle_scope__, decltype(closeScope)> scope(NapiUtils::OpenScope(env), closeScope);
-        void *theId = nullptr;
-        {
-            auto innerCloseScope = [env](napi_handle_scope scope) { NapiUtils::CloseScope(env, scope); };
-            std::unique_ptr<napi_handle_scope__, decltype(innerCloseScope)> innerScope(
-                NapiUtils::OpenScope(env), innerCloseScope);
-            auto queueWrapper = NapiUtils::GetValueFromGlobal(env, HTTP_UV_SYNC_QUEUE_NAME);
-            if (!queueWrapper) {
-                return;
-            }
-            napi_unwrap(env, queueWrapper, &theId);
-        }
-        if (!theId) { // that is why moduleId is started from 1
-            return;
-        }
         UvHandler handler;
         {
             std::lock_guard lock(g_mutex);
-            auto it = g_handlerQueueMap.find(reinterpret_cast<uint64_t>(theId));
+            auto it = g_handlerQueueMap.find(workData->queueId);
             if (it == g_handlerQueueMap.end()) {
                 return;
             }
@@ -890,10 +872,15 @@ void CreateUvQueueWorkByModuleId(napi_env env, const UvHandler &handler, uint64_
             return;
         }
         work = new (std::nothrow) uv_work_t;
-        if (work == nullptr) {
+        auto workData = new (std::nothrow) UvQueueWorkData;
+        if (work == nullptr || workData == nullptr) {
+            delete work;
+            delete workData;
             return;
         }
-        work->data = env;
+        workData->env = env;
+        workData->queueId = id;
+        work->data = workData;
         it->second->Push(handler);
     }
 
@@ -901,6 +888,7 @@ void CreateUvQueueWorkByModuleId(napi_env env, const UvHandler &handler, uint64_
         int ret = uv_queue_work_with_qos(loop, work, [](uv_work_t *) {}, MakeUvCallback(), uv_qos_default);
         if (ret != 0) {
             NETSTACK_LOGE("uv_queue_work_with_qos MakeUvCallback error = %{public}d, manual delete", ret);
+            delete static_cast<UvQueueWorkData *>(work->data);
             delete work;
         }
     }

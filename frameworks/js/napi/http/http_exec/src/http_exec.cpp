@@ -101,6 +101,19 @@ namespace OHOS::NetStack::Http {
 static constexpr uint64_t MILLISECONDS_PER_SECOND = 1000;
 static constexpr uint64_t MAX_LOW_SPEED_TIME_SECONDS = INT32_MAX / 1000;
 
+static void ReleaseRequestContextAsync(RequestContext *context)
+{
+    if (context == nullptr || context->IsSyncWait()) {
+        return;
+    }
+    napi_env env = context->GetEnv();
+    if (env == nullptr) {
+        return;
+    }
+    NapiUtils::CreateUvQueueWorkByModuleId(env, [context]() { RequestContextDeleter(context); },
+                                           context->GetModuleId());
+}
+
 bool HttpExec::SetLowSpeedOption(CURL *curl, RequestContext *context)
 {
     uint32_t lowSpeedLimit = context->options.GetLowSpeedLimit();
@@ -142,6 +155,10 @@ void ExtResInfoNapiParser::SetErrorInfo(const std::string &key, const std::strin
 static void AsyncWorkRequestInStreamCallback(napi_env env, napi_status status, void *data)
 {
     if (status != napi_ok) {
+        RequestContextDeleter(static_cast<RequestContext *>(data));
+        return;
+    }
+    if (data == nullptr) {
         return;
     }
     std::unique_ptr<RequestContext, decltype(&RequestContextDeleter)> context(static_cast<RequestContext *>(data),
@@ -359,6 +376,7 @@ void HttpExec::FinalResponseProcessing(RequestContext *requestContext)
 void HttpExec::AsyncWorkRequestCallback(napi_env env, napi_status status, void *data)
 {
     if (status != napi_ok) {
+        RequestContextDeleter(static_cast<RequestContext *>(data));
         return;
     }
     if (!data) {
@@ -366,6 +384,8 @@ void HttpExec::AsyncWorkRequestCallback(napi_env env, napi_status status, void *
     }
     auto context = reinterpret_cast<RequestContext *>(data);
     if (context->magicNumber_ != MAGIC_NUMBER) {
+        NETSTACK_LOGE("request context magic number mismatch, release context");
+        RequestContextDeleter(context);
         return;
     }
     auto handleFinalResponseProcessing = std::bind(FinalResponseProcessing, context);
@@ -1224,6 +1244,9 @@ void HttpExec::HandleCurlData(CURLMsg *msg)
 #endif
 {
     if (msg == nullptr || msg->easy_handle == nullptr) {
+#if HAS_NETMANAGER_BASE
+        ReleaseRequestContextAsync(context);
+#endif
         return;
     }
     auto handle = msg->easy_handle;
@@ -1274,6 +1297,7 @@ void HttpExec::HandleCurlData(CURLMsg *msg)
     }
     if (context->GetSharedManager() == nullptr) {
         NETSTACK_LOGE("can not find context manager");
+        ReleaseRequestContextAsync(context);
         return;
     }
     if (context->IsRequestInStream()) {
@@ -1318,7 +1342,9 @@ void HttpExec::EnqueueCallback(RequestContext *context)
             NapiUtils::CreateUvQueueWorkByModuleId(
                 env, std::bind(AsyncWorkRequestCallback, env, napi_ok, context), moduleId);
         }
+        return;
     }
+    ReleaseRequestContextAsync(context);
 }
 
 bool HttpExec::HandleInitialRequestPostProcessing(
