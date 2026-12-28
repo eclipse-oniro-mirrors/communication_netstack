@@ -52,6 +52,9 @@ void SetWrappedObjectTypeTag(napi_env env, napi_value value, WrappedObjectType t
 
 bool CheckWrappedObjectTypeTag(napi_env env, napi_value value, WrappedObjectType type);
 
+bool ShouldCreateAsyncWorkForOutAsyncWork(const BaseContext &context,
+                                          const std::shared_ptr<EventManager> &sharedManager);
+
 template <class Context>
 napi_value InterfaceWithManagerWrapper(napi_env env, napi_callback_info info, const std::string &asyncWorkName,
                                        bool (*Work)(napi_env, napi_value, Context *), AsyncWorkExecutor executor,
@@ -218,8 +221,9 @@ napi_value InterfaceWithOutAsyncWorkWithManagerWrapper(napi_env env, napi_callba
         }
     }
     auto sm = context->GetSharedManager();
-    if (!context->IsParseOK() || !context->IsExecOK() || context->IsPermissionDenied() ||
-        context->IsNoAllowedHost() || context->IsCleartextNotPermitted() || (sm && sm->IsEventDestroy())) {
+    // ExecRequest may return false after EnqueueCallback() already queued a UV completion for this context.
+    // Do not create a second NAPI async work completion path solely because IsExecOK() is false.
+    if (ShouldCreateAsyncWorkForOutAsyncWork(*context, sm)) {
         if (!context->CreateAsyncWork(asyncWorkName, executor, callback)) {
             context->DeleteReference();
             context->ClearSelfAlive();

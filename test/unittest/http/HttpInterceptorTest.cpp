@@ -23,6 +23,7 @@
 #endif
 
 #include "http_interceptor.h"
+#include "module_template.h"
 #include "netstack_log.h"
 #include "request_context.h"
 
@@ -491,5 +492,23 @@ HWTEST_F(HttpInterceptorTest, RequestContextRepeatedSetInterceptorRefsTest001, T
         ASSERT_NE(context.GetInterceptor(), nullptr);
     }
     EXPECT_EQ(manager.use_count(), 2);
+}
+
+HWTEST_F(HttpInterceptorTest, OutAsyncWorkDecisionAfterExecFailedTest001, TestSize.Level1)
+{
+    auto manager = std::make_shared<OHOS::NetStack::EventManager>();
+    RequestContext context(nullptr, manager);
+    context.SetParseOK(true);
+    // Global request interceptor abort makes ExecRequest return false after EnqueueCallback has queued
+    // a UV completion for this context; the wrapper must not add a second NAPI async work path.
+    context.SetExecOK(false);
+    EXPECT_FALSE(OHOS::NetStack::ModuleTemplate::ShouldCreateAsyncWorkForOutAsyncWork(context, manager));
+
+    context.SetPermissionDenied(true);
+    EXPECT_TRUE(OHOS::NetStack::ModuleTemplate::ShouldCreateAsyncWorkForOutAsyncWork(context, manager));
+    context.SetPermissionDenied(false);
+
+    manager->SetEventDestroy(true);
+    EXPECT_TRUE(OHOS::NetStack::ModuleTemplate::ShouldCreateAsyncWorkForOutAsyncWork(context, manager));
 }
 } // namespace
