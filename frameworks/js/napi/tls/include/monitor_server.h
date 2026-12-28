@@ -76,6 +76,10 @@ private:
 
     void InsertEventMessage(TLSSocketServer *tlsSocketServer, int clientId,
         const std::shared_ptr<EventManager> &eventManager);
+    void EmitMessageEvent(const std::shared_ptr<EventManager> &eventManager, napi_env env,
+        const int &clientFd, std::string data, const Socket::SocketRemoteInfo &remoteInfo);
+    void HandleOrderedQueueOverflow(const std::shared_ptr<EventManager> &eventManager, int32_t clientId,
+        MessageRecvParma *data);
 };
 } // namespace TlsSocketServer
 } // namespace NetStack

@@ -361,6 +361,9 @@ bool TLSSocketServerExec::ExecSend(TLSServerSendContext *context)
         return false;
     }
     if (connection->IsRemovedFromServer()) {
+        // Keep the historical contract: send on an already removed connection resolves successfully
+        // (XTS TlsSocketServerClose 0300/0400 assert this), while the error event reports EINVAL
+        // consistently with TLSSocketServer::Send.
         NETSTACK_LOGE("socket = %{public}d The connection has been disconnected", context->clientId_);
         tlsSocketServer->ReportError(TlsSocket::TLS_ERR_SYS_EINVAL, "The send failed with no corresponding socketFd");
         return context->errorNumber_ == TlsSocket::TlsSocketError::TLSSOCKET_SUCCESS;
@@ -406,7 +409,12 @@ bool TLSSocketServerExec::ExecClose(TLSServerCloseContext *context)
         context->SetError(TlsSocket::TLS_ERR_SYS_EINVAL, TlsSocket::MakeErrorMessage(TlsSocket::TLS_ERR_SYS_EINVAL));
         return false;
     }
-    if (!connection->Close()) {
+    int32_t clientId = connection->GetClientID();
+    int32_t socketFd = connection->GetSocketFd();
+    bool closed = connection->Close();
+    tlsSocketServer->RemoveConnectByClientID(clientId);
+    connection->CallOnCloseCallback(socketFd);
+    if (!closed) {
         int resErr = connection->GetSSLError();
         NETSTACK_LOGE("close error is %{public}d %{public}d", resErr, errno);
         tlsSocketServer->ReportError(resErr, TlsSocket::MakeSSLErrorString(resErr));
@@ -751,8 +759,10 @@ napi_value TLSSocketServerExec::SendCallback(TLSServerSendContext *context)
 
 napi_value TLSSocketServerExec::CloseCallback(TLSServerCloseContext *context)
 {
-    context->EmitSharedManager(EVENT_CLOSE, std::make_pair(NapiUtils::GetUndefined(context->GetEnv()),
-        NapiUtils::GetUndefined(context->GetEnv())));
+    (void)context;
+    // The close event is emitted exactly once by Connection::CallOnCloseCallback (which also covers
+    // peer-initiated close). Emitting EVENT_CLOSE here again would deliver two close events to JS
+    // for one explicit connection.close() call.
     return NapiUtils::GetUndefined(context->GetEnv());
 }
 

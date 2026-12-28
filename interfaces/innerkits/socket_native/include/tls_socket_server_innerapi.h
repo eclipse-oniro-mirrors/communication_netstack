@@ -32,21 +32,28 @@
 #include "tls_key.h"
 #include "tls_socket_client_innerapi.h"
 #include <any>
+#include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <poll.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
+#include <utility>
 #include <vector>
-#include <deque>
 
 namespace OHOS {
 namespace NetStack {
 namespace TlsSocketServer {
 constexpr int USER_LIMIT = 10;
+// Bounded pre-listener message cache: replay on registration, but never grow without limit.
+constexpr std::size_t MAX_CACHED_MESSAGE_BYTES = 8 * 1024 * 1024;
+constexpr std::size_t MAX_CACHED_MESSAGE_COUNT = 512;
 struct CacheInfo {
     std::string data;
     Socket::SocketRemoteInfo remoteInfo;
@@ -377,9 +384,17 @@ public:
         void CallOnMessageCallback(int32_t socketFd, const std::string &data,
                                    const Socket::SocketRemoteInfo &remoteInfo);
 
+        bool HasPendingSslData();
+
+        int GetLastSslError();
+
         void SetClientID(int32_t clientID);
 
         [[nodiscard]] int GetClientID();
+
+        void MarkRemovedFromServer();
+
+        [[nodiscard]] bool IsRemovedFromServer() const;
 
         void CallOnCloseCallback(const int32_t socketFd);
         void OnClose(const OnCloseCallback &onCloseCallback);
@@ -402,13 +417,14 @@ public:
 
         void CallOnErrorCallback(int32_t err, const std::string &errString);
 
+        int GetSSLError();
+
         class DataCache {
         public:
-            
             CacheInfo Get()
             {
                 std::lock_guard l(mutex_);
-                CacheInfo cache = cacheDeque_.front();
+                CacheInfo cache = std::move(cacheDeque_.front());
                 cacheDeque_.pop_front();
                 return cache;
             }
@@ -421,6 +437,21 @@ public:
             {
                 std::lock_guard l(mutex_);
                 return cacheDeque_.empty();
+            }
+            void Clear()
+            {
+                std::lock_guard l(mutex_);
+                cacheDeque_.clear();
+            }
+            bool TryGet(CacheInfo &cache)
+            {
+                std::lock_guard l(mutex_);
+                if (cacheDeque_.empty()) {
+                    return false;
+                }
+                cache = std::move(cacheDeque_.front());
+                cacheDeque_.pop_front();
+                return true;
             }
 
         private:
@@ -436,7 +467,15 @@ public:
         bool StartShakingHands(const TlsSocket::TLSConnectOptions &options);
         bool GetRemoteCertificateFromPeer(X509 *peerX509);
         bool SetRemoteCertRawData(X509 *peerX509);
-        void CachedMessageCallback();
+        bool SetSharedSigalsLocked();
+        void DrainMessageCache();
+        void DeliverPendingMessages(const std::deque<CacheInfo> &pending,
+                                    const OnMessageCallback &callback, int32_t socketFd);
+        struct ConnectionState;
+        ConnectionState &GetConnectionState() const;
+        static void ReleaseConnectionState(const Connection *connection);
+        void SetSocketFd(int32_t socketFd);
+        void HandleMessageCacheOverflow();
 
     private:
         ssl_st *ssl_ = nullptr;
@@ -463,6 +502,7 @@ public:
 private:
     void SetLocalTlsConfiguration(const TlsSocket::TLSConnectOptions &config);
     bool RecvRemoteInfo(int socketFd, int index);
+    std::shared_ptr<Connection> GetConnectionBySocketFd(int socketFd);
     void RemoveConnect(int socketFd);
     void AddConnect(int socketFd, std::shared_ptr<Connection> connection);
     void CallListenCallback(int32_t err, ListenCallback callback);
@@ -479,7 +519,7 @@ private:
     void GetAddr(const Socket::NetAddress &address, sockaddr_in *addr4, sockaddr_in6 *addr6, sockaddr **addr,
                  socklen_t *len);
     static constexpr const size_t MAX_ERROR_LEN = 128;
-    static constexpr const size_t MAX_BUFFER_SIZE = 8192;
+    static constexpr const size_t MAX_BUFFER_SIZE = 16384;
 
     void PollThread(const TlsSocket::TLSConnectOptions &tlsListenOptions);
     void NotifyRcvThdExit();
@@ -504,6 +544,15 @@ private:
     void ProcessTcpAccept(const TlsSocket::TLSConnectOptions &tlsListenOptions, int clientId);
     bool DropFdFromPollList(int &fd_index);
     void InitPollList(const int &listendFd);
+    bool RecvLoop(const std::shared_ptr<Connection> &connection, int socketFd, int index);
+    std::shared_ptr<Connection> GetConnectionBySlot(int index);
+    int32_t GetSlotClientId(int index) const;
+    void SetSlotClientId(int index, int32_t clientId);
+    void RebindSlotClientId(int index);
+    int GetPollErrorCode(int fd, uint16_t revents);
+    bool HandlePollError(int index);
+    bool HandleClientPollEvent(int index);
+    void PollLoop(const TlsSocket::TLSConnectOptions &tlsListenOptions);
 
     pollfd fds_[USER_LIMIT + 1];
     std::atomic_bool isRunning_ = false;
@@ -511,6 +560,7 @@ private:
 public:
     std::shared_ptr<Connection> GetConnectionByClientID(int clientid);
     int GetConnectionClientCount();
+    void RemoveConnectByClientID(int32_t clientId);
 
     void SetTlsConnectionSecureOptions(const TlsSocket::TLSConnectOptions &tlsListenOptions, int clientID,
                                        int connectFD, std::shared_ptr<Connection> &connection);

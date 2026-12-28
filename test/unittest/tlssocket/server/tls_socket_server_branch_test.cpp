@@ -16,6 +16,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef GTEST_API_
@@ -38,6 +39,9 @@
 namespace OHOS {
 namespace NetStack {
 namespace TlsSocketServer {
+// AllocateClientId has external linkage when tls_socket_server.cpp is built with UNITTEST=1
+// (this target does so). Declared here so the test can verify id allocation directly.
+int32_t AllocateClientId(const TLSSocketServer *server);
 
 class TlsSocketServerBranchTest : public testing::Test {
 public:
@@ -418,6 +422,129 @@ HWTEST_F(TlsSocketServerBranchTest, TlsSocketServerBranchTest035, testing::ext::
     // assert before delete: reading server->sockRcvExit_ after delete is use-after-free
     EXPECT_TRUE(server->sockRcvExit_);
     delete server;
+}
+
+namespace {
+struct SlotBranchConnection {
+    std::shared_ptr<TLSSocketServer::Connection> connection;
+    int32_t clientId = 0;
+    int fd = -1;
+};
+
+// Registers a connection the same way a real accept does: fd_ + connection map entry + slot id.
+// The client id is taken from AllocateClientId so the test exercises the real allocator state.
+bool AddSlotBranchConnection(TLSSocketServer &server, SlotBranchConnection &slot)
+{
+    int sockets[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        return false;
+    }
+    // Same owner tag as Connection::Close()'s NETSTACK_FDSAN_CLOSE(socketFd_, NETSTACK_FDSAN_TAG).
+    NETSTACK_FDSAN_EXCHANGE(sockets[0], NETSTACK_FDSAN_TAG);
+    slot.clientId = AllocateClientId(&server);
+    slot.fd = sockets[0];
+    slot.connection = std::make_shared<TLSSocketServer::Connection>();
+    slot.connection->SetClientID(slot.clientId);
+    slot.connection->socketFd_ = sockets[0];
+    int index = server.GetConnectionClientCount() + 1;
+    server.fds_[index].fd = sockets[0];
+    server.fds_[index].events = POLLIN | POLLRDHUP | POLLERR;
+    server.fds_[index].revents = 0;
+    server.userCounter_ = index;
+    server.SetSlotClientId(index, slot.clientId);
+    server.AddConnect(sockets[0], slot.connection);
+    close(sockets[1]);
+    return true;
+}
+} // namespace
+
+HWTEST_F(TlsSocketServerBranchTest, TlsSocketServerBranchTest036, testing::ext::TestSize.Level2)
+{
+    // Dropping a middle slot moves the tail connection into the freed slot. The slot mapping must
+    // keep resolving the moved connection and a new connection must not overwrite its map entry.
+    auto server = std::make_shared<TLSSocketServer>();
+    for (int i = 0; i <= USER_LIMIT; ++i) {
+        server->fds_[i].fd = -1;
+    }
+    SlotBranchConnection conn1;
+    SlotBranchConnection conn2;
+    SlotBranchConnection conn3;
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn1));
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn2));
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn3));
+    ASSERT_EQ(server->GetConnectionClientCount(), 3);
+    ASSERT_EQ(conn1.clientId, 1);
+    ASSERT_EQ(conn2.clientId, 2);
+    ASSERT_EQ(conn3.clientId, 3);
+
+    server->Close(conn2.fd, [](int32_t) {});
+    int dropIndex = 2;
+    server->DropFdFromPollList(dropIndex);
+    EXPECT_EQ(server->GetConnectionClientCount(), 2);
+    EXPECT_EQ(server->GetSlotClientId(2), conn3.clientId);
+    std::shared_ptr<TLSSocketServer::Connection> moved = server->GetConnectionBySlot(2);
+    EXPECT_NE(moved, nullptr);
+    if (moved != nullptr) {
+        EXPECT_EQ(moved->GetClientID(), conn3.clientId);
+    }
+
+    // AllocateClientId must advance monotonically: conn1/2/3 consumed 1/2/3, so the next
+    // connection gets 4 and never reuses the released conn2 id (2) or the live ids (1, 3).
+    SlotBranchConnection conn4;
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn4));
+    EXPECT_EQ(conn4.clientId, 4);
+    EXPECT_NE(conn4.clientId, conn1.clientId);
+    EXPECT_NE(conn4.clientId, conn2.clientId);
+    EXPECT_NE(conn4.clientId, conn3.clientId);
+    EXPECT_EQ(server->GetConnectionByClientID(conn3.clientId), conn3.connection);
+    std::shared_ptr<TLSSocketServer::Connection> movedAfter = server->GetConnectionBySlot(2);
+    EXPECT_NE(movedAfter, nullptr);
+    if (movedAfter != nullptr) {
+        EXPECT_EQ(movedAfter->GetClientID(), conn3.clientId);
+    }
+    std::shared_ptr<TLSSocketServer::Connection> added = server->GetConnectionBySlot(3);
+    EXPECT_NE(added, nullptr);
+    if (added != nullptr) {
+        EXPECT_EQ(added->GetClientID(), conn4.clientId);
+    }
+}
+
+HWTEST_F(TlsSocketServerBranchTest, TlsSocketServerBranchTest037, testing::ext::TestSize.Level2)
+{
+    // A poll error on the moved slot must still find and close the moved connection.
+    auto server = std::make_shared<TLSSocketServer>();
+    for (int i = 0; i <= USER_LIMIT; ++i) {
+        server->fds_[i].fd = -1;
+    }
+    SlotBranchConnection conn1;
+    SlotBranchConnection conn2;
+    SlotBranchConnection conn3;
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn1));
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn2));
+    ASSERT_TRUE(AddSlotBranchConnection(*server, conn3));
+    ASSERT_EQ(conn1.clientId, 1);
+    ASSERT_EQ(conn2.clientId, 2);
+    ASSERT_EQ(conn3.clientId, 3);
+    server->Close(conn2.fd, [](int32_t) {});
+    int dropIndex = 2;
+    server->DropFdFromPollList(dropIndex);
+
+    int closeCount = 0;
+    conn3.connection->OnClose([&closeCount](const int &) { closeCount++; });
+    server->fds_[2].revents = POLLERR;
+    server->HandlePollError(2);
+    EXPECT_EQ(closeCount, 1);
+    EXPECT_TRUE(conn3.connection->IsRemovedFromServer());
+    EXPECT_EQ(server->GetConnectionByClientID(conn3.clientId), nullptr);
+    EXPECT_EQ(server->GetConnectionClientCount(), 1);
+
+    // The allocator advanced to 3 during setup, so the next id is 4 and must not reuse the
+    // released ids (2, 3) or the live id (1).
+    int32_t nextAfterReclaim = AllocateClientId(server.get());
+    EXPECT_EQ(nextAfterReclaim, 4);
+    EXPECT_NE(nextAfterReclaim, conn1.clientId);
+    EXPECT_NE(nextAfterReclaim, conn2.clientId);
+    EXPECT_NE(nextAfterReclaim, conn3.clientId);
 }
 } // namespace TlsSocketServer
 } // namespace NetStack

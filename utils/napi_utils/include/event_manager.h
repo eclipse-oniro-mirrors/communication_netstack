@@ -67,6 +67,8 @@ public:
 
     void AddListener(napi_env env, const std::string &type, napi_value callback, bool once, bool asyncCallback);
 
+    [[nodiscard]] napi_env GetEnv() const;
+
     void DeleteListener(const std::string &type, napi_value callback);
 
     void Emit(const std::string &type, const std::pair<napi_value, napi_value> &argv);
@@ -87,7 +89,8 @@ public:
 
     [[nodiscard]] bool IsSocketEverCreated();
 
-    void EmitByUvWithoutCheckShared(const std::string &type, void *data, void(Handler)(uv_work_t *, int status));
+    void EmitByUvWithoutCheckShared(const std::string &type, void *data, void(Handler)(uv_work_t *, int status),
+                                    void (*deleter)(void *) = nullptr);
 
     void EmitWithoutUV(const std::string &type, void *data,
         napi_value (*MakeJsValue)(napi_env, const std::shared_ptr<EventManager> &));
@@ -176,7 +179,7 @@ public:
 
     [[nodiscard]] uint32_t GetMaxConnForOneClient() const;
 private:
-    std::shared_mutex mutexForListenersAndEmitByUv_;
+    mutable std::shared_mutex mutexForListenersAndEmitByUv_;
     std::shared_mutex dataMutex_;
     std::mutex dataQueueMutex_;
     std::list<std::shared_ptr<EventListener>> listeners_;
@@ -293,9 +296,10 @@ struct UvWorkWrapperShared {
     UvWorkWrapperShared() = delete;
 
     UvWorkWrapperShared(void *theData, napi_env theEnv, std::string eventType,
-                        const std::shared_ptr<EventManager> &eventManager);
+                        const std::shared_ptr<EventManager> &eventManager, void (*dataDeleter)(void *) = nullptr);
 
     void *data = nullptr;
+    void (*deleter)(void *) = nullptr;
     napi_env env = nullptr;
     std::string type;
     std::shared_ptr<EventManager> manager;
