@@ -26,6 +26,11 @@ constexpr const uint32_t MAX_LIMIT = 100 * 1024 * 1024;
 constexpr const uint32_t DEFAULT_MAX_LIMIT = 5 * 1024 * 1024;
 constexpr const uint32_t DEFAULT_READ_TIMEOUT = 60000;
 constexpr const uint32_t DEFAULT_CONNECT_TIMEOUT = 60000;
+constexpr const uint32_t MAX_REDIRECTS = 30;
+// Fixed cap for cumulative response headers, independent of the user's maxLimit:
+// NAPI applies no header bound at all, and coupling this to maxLimit would break
+// streaming requests that set a small maxLimit while the server sends larger headers
+constexpr const size_t MAX_RESPONSE_HEADER_SIZE = 5 * 1024 * 1024;
 constexpr const size_t MAX_JSON_PARSE_SIZE = 65536;
 constexpr const uint32_t MIN_PRIORITY = 1;
 constexpr const uint32_t MAX_PRIORITY = 1000;
@@ -182,6 +187,8 @@ enum class HttpErrorCode {
     HTTP_REMOTE_FILE_NOT_FOUND = HTTP_ERROR_CODE_BASE + CURLE_REMOTE_FILE_NOT_FOUND,
     HTTP_AUTH_ERROR = HTTP_ERROR_CODE_BASE + CURLE_AUTH_ERROR,
     HTTP_REQUEST_INTERCEPTED = 2300996,
+    HTTP_CLEARTEXT_NOT_PERMITTED = 2300997,
+    HTTP_NOT_ALLOWED_HOST = 2300998,
     HTTP_UNKNOWN_OTHER_ERROR = 2300999
 };
 

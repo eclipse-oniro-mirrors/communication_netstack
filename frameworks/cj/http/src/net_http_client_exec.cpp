@@ -626,9 +626,15 @@ static int VerifyCertPubkey(X509 *cert, const std::string &pinnedPubkey)
     unsigned char *certPubkey = nullptr;
     int pubkeyLen = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &certPubkey);
     std::string certPubKeyDigest;
-    if (!CommonUtils::Sha256sum(certPubkey, pubkeyLen, certPubKeyDigest)) {
+    if (pubkeyLen <= 0 || certPubkey == nullptr) {
+        NETSTACK_LOGE("i2d_X509_PUBKEY failed");
         return CURLE_BAD_FUNCTION_ARGUMENT;
     }
+    if (!CommonUtils::Sha256sum(certPubkey, static_cast<size_t>(pubkeyLen), certPubKeyDigest)) {
+        OPENSSL_free(certPubkey);
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    OPENSSL_free(certPubkey);
     NETSTACK_LOGI("pubkey sha256: %{public}s", certPubKeyDigest.c_str());
     if (CommonUtils::IsCertPubKeyInPinned(certPubKeyDigest, pinnedPubkey)) {
         return CURLE_OK;
@@ -700,12 +706,11 @@ CURLcode SslCtxFunction(CURL *curl, void *sslCtx, void *parm)
     return CURLE_OK;
 }
 
-bool NetHttpClientExec::SetServerSSLCertOption(CURL *curl, OHOS::NetStack::Http::RequestContext *context)
-{
-#ifndef NO_SSL_CERTIFICATION
 #ifdef HAS_NETMANAGER_BASE
-    auto hostname = CommonUtils::GetHostnameFromURL(context->options.GetUrl());
 #if !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
+[[maybe_unused]] static void PrepareCertsPath(const std::string &hostname,
+    OHOS::NetStack::Http::RequestContext *context)
+{
     std::vector<std::string> certs;
     // add app cert path
     auto ret = NetworkSecurityConfig::GetInstance().GetTrustAnchorsForHostName(hostname, certs);
@@ -713,12 +718,30 @@ bool NetHttpClientExec::SetServerSSLCertOption(CURL *curl, OHOS::NetStack::Http:
         NETSTACK_LOGE("GetTrustAnchorsForHostName error. ret [%{public}d]", ret);
     }
 #ifdef HTTP_MULTIPATH_CERT_ENABLE
-    // add user cert path
-    certs.emplace_back(USER_CERT_ROOT_PATH);
-    certs.emplace_back(BASE_PATH + std::to_string(getuid() / UID_TRANSFORM_DIVISOR));
+    // add user cert path: only when the app's network security config allows it,
+    // aligning with NAPI HttpExec::TrustUser0AndUserCa (user-installed CAs are not trusted by default)
+    if (NetworkSecurityConfig::GetInstance().TrustUser0Ca()) {
+        certs.emplace_back(USER_CERT_ROOT_PATH);
+    }
+    if (NetworkSecurityConfig::GetInstance().TrustUserCa()) {
+        certs.emplace_back(BASE_PATH + std::to_string(getuid() / UID_TRANSFORM_DIVISOR));
+    }
     // add system cert path
     certs.emplace_back(HTTP_PREPARE_CA_PATH);
     context->SetCertsPath(std::move(certs), context->options.GetCaPath());
+#endif
+}
+#endif // !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
+#endif // HAS_NETMANAGER_BASE
+
+bool NetHttpClientExec::SetServerSSLCertOption(CURL *curl, OHOS::NetStack::Http::RequestContext *context)
+{
+#ifndef NO_SSL_CERTIFICATION
+#ifdef HAS_NETMANAGER_BASE
+    auto hostname = CommonUtils::GetHostnameFromURL(context->options.GetUrl());
+#if !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
+    PrepareCertsPath(hostname, context);
+#ifdef HTTP_MULTIPATH_CERT_ENABLE
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_SSL_VERIFYPEER, 1L, context);
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_SSL_VERIFYHOST, 2L, context);
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_CAINFO, nullptr, context);
@@ -929,6 +952,11 @@ bool NetHttpClientExec::SetOption(CURL *curl, RequestContext *context, struct cu
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_HEADERDATA, context, context);
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_HTTPHEADER, requestHeader, context);
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_FOLLOWLOCATION, 1L, context);
+    // Limit redirects: libcurl defaults to -1 (unlimited), aligning with the
+    // NAPI-side default to keep a malicious redirect loop from exhausting the client
+    // CURLOPT_MAXREDIRS is read by libcurl as long; the uint32_t constant must be
+    // widened explicitly (variadic args are not implicitly converted)
+    NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_MAXREDIRS, static_cast<long>(MAX_REDIRECTS), context);
 
     /* first #undef CURL_DISABLE_COOKIES in curl config */
     NETSTACK_CURL_EASY_SET_OPTION(curl, CURLOPT_COOKIEFILE, "", context);
@@ -952,6 +980,10 @@ size_t NetHttpClientExec::OnWritingMemoryBody(const void *data, size_t size, siz
     if (context == nullptr) {
         return 0;
     }
+    if (size != 0 && memBytes > SIZE_MAX / size) {
+        NETSTACK_LOGE("OnWritingMemoryBody: integer overflow detected");
+        return 0;
+    }
     if (context->IsDestroyed()) {
         context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
         return 0;
@@ -962,6 +994,12 @@ size_t NetHttpClientExec::OnWritingMemoryBody(const void *data, size_t size, siz
         dataReceiveCallbacks = context->streamingCallback->dataReceive;
     }
     if (context->IsRequestInStream() && !dataReceiveCallbacks.empty()) {
+        // per-chunk limit, aligned with NAPI's streaming path
+        if (size * memBytes > context->options.GetMaxLimit()) {
+            NETSTACK_LOGE("stream response data exceeds the maximum limit");
+            context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
+            return 0;
+        }
         context->SetTempData(data, size * memBytes);
         // call OnDataReceive
         auto tmp = context->GetTempData();
@@ -979,7 +1017,9 @@ size_t NetHttpClientExec::OnWritingMemoryBody(const void *data, size_t size, siz
         context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
         return size * memBytes;
     }
-    if (context->response.GetResult().size() > context->options.GetMaxLimit()) {
+    if (context->response.GetResult().size() > context->options.GetMaxLimit() ||
+        (memBytes > 0 && size > context->options.GetMaxLimit() / memBytes) ||
+        size * memBytes > context->options.GetMaxLimit()) {
         NETSTACK_LOGE("response data exceeds the maximum limit");
         context->StopAndCachePerformanceTiming(RESPONSE_BODY_TIMING);
         return 0;
@@ -1011,16 +1051,27 @@ size_t NetHttpClientExec::OnWritingMemoryHeader(const void *data, size_t size, s
     if (context == nullptr) {
         return 0;
     }
+    if (size != 0 && memBytes > SIZE_MAX / size) {
+        NETSTACK_LOGE("OnWritingMemoryHeader: integer overflow detected");
+        context->StopAndCachePerformanceTiming(RESPONSE_HEADER_TIMING);
+        return 0;
+    }
     if (context->IsDestroyed()) {
         context->StopAndCachePerformanceTiming(RESPONSE_HEADER_TIMING);
         return 0;
     }
-    if (context->response.GetResult().size() > context->options.GetMaxLimit()) {
-        NETSTACK_LOGE("response data exceeds the maximum limit");
+    // Bound the accumulated header length, not the body length: GetResult() is
+    // always empty during the header phase. Use the fixed MAX_RESPONSE_HEADER_SIZE
+    // cap (not the user's maxLimit) so a small maxLimit cannot reject large headers
+    size_t headerLength = context->response.GetRawHeader().size();
+    size_t chunkLength = size * memBytes;
+    if (headerLength > MAX_RESPONSE_HEADER_SIZE ||
+        chunkLength > MAX_RESPONSE_HEADER_SIZE - headerLength) {
+        NETSTACK_LOGE("response header exceeds the maximum limit");
         context->StopAndCachePerformanceTiming(RESPONSE_HEADER_TIMING);
         return 0;
     }
-    context->response.AppendRawHeader(data, size * memBytes);
+    context->response.AppendRawHeader(data, chunkLength);
     if (CommonUtils::EndsWith(context->response.GetRawHeader(), HTTP_RESPONSE_HEADER_SEPARATOR)) {
         context->response.ParseHeaders();
         NotifyHeadersReceive(context);
