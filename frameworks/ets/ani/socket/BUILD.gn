@@ -129,7 +129,7 @@ ohos_rust_shared_library("socket_ani") {
 
 generate_static_abc("socket") {
   base_url = "./ets"
-  files = [ "ets/@ohos.net.socket.ets" ]
+  files = [ "ets/@ohos.net.socket.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/socket.abc"
 }
