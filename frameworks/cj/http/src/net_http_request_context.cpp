@@ -16,6 +16,8 @@
 #include "net_http_request_context.h"
 
 #include <algorithm>
+#include <mutex>
+#include <string>
 
 #include "constant.h"
 #include "net_http_client_exec.h"
@@ -28,6 +30,9 @@ static constexpr const uint32_t DNS_SERVER_SIZE = 3;
 static constexpr const int32_t PROP_UNSET = -1;
 static constexpr size_t PERMISSION_DENIED_CODE = 201;
 static constexpr const char *PERMISSION_DENIED_MSG = "Permission denied";
+static bool g_appIsAtomicService = false;
+static std::string g_appBundleName;
+static std::once_flag g_isAtomicServiceFlag;
 namespace OHOS::NetStack::Http {
 static const std::map<int32_t, const char *> HTTP_ERR_MAP = {
     {static_cast<int32_t>(HttpErrorCode::HTTP_UNSUPPORTED_PROTOCOL), "Unsupported protocol."},
@@ -66,6 +71,10 @@ static const std::map<int32_t, const char *> HTTP_ERR_MAP = {
     {static_cast<int32_t>(HttpErrorCode::HTTP_AUTH_ERROR), "Authentication error."},
     {static_cast<int32_t>(HttpErrorCode::HTTP_REQUEST_INTERCEPTED),
         "The request was intercepted by the HTTP global interceptor."},
+    {static_cast<int32_t>(HttpErrorCode::HTTP_CLEARTEXT_NOT_PERMITTED),
+        "Cleartext traffic not permitted."},
+    {static_cast<int32_t>(HttpErrorCode::HTTP_NOT_ALLOWED_HOST),
+        "It is not allowed to access this domain."},
     {static_cast<int32_t>(HttpErrorCode::HTTP_UNKNOWN_OTHER_ERROR), "Internal error."},
 };
 RequestContext::RequestContext()
@@ -399,7 +408,8 @@ void RequestContext::ParseParams(std::string url, CHttpRequestOptions *ops)
         options.SetConnectTimeout(ops->connectTimeout);
         usingCache_ = ops->usingCache;
         if (ops->usingProtocol == static_cast<int32_t>(HttpProtocol::HTTP1_1) ||
-            ops->usingProtocol == static_cast<int32_t>(HttpProtocol::HTTP2)) {
+            ops->usingProtocol == static_cast<int32_t>(HttpProtocol::HTTP2) ||
+            ops->usingProtocol == static_cast<int32_t>(HttpProtocol::HTTP3)) {
                 options.SetUsingProtocol(static_cast<HttpProtocol>(ops->usingProtocol));
             }
         if (ops->expectDataType != PROP_UNSET) {
@@ -586,6 +596,39 @@ void RequestContext::SendResponse()
     respCallback(resp);
 }
 
+static bool ExecRequestCheck(OHOS::NetStack::Http::RequestContext *context, int32_t &errorCode,
+    std::string &errorMessage)
+{
+    // Atomic-service domain whitelist check, aligning with NAPI
+    // HttpExec::ExecRequestCheck (violation reports 2300998).
+    std::call_once(g_isAtomicServiceFlag, []() {
+        g_appIsAtomicService = CommonUtils::IsAtomicService(g_appBundleName);
+        NETSTACK_LOGI("IsAtomicService bundleName is %{public}s, isAtomicService is %{public}d",
+                      g_appBundleName.c_str(), g_appIsAtomicService);
+    });
+    if (g_appIsAtomicService &&
+        !CommonUtils::IsAllowedHostname(g_appBundleName, CommonUtils::DOMAIN_TYPE_HTTP_REQUEST,
+                                        context->options.GetUrl())) {
+        NETSTACK_LOGE("The atomic service is not allowed to access this domain");
+        context->SetErrorCode(static_cast<int32_t>(HttpErrorCode::HTTP_NOT_ALLOWED_HOST) -
+                              static_cast<int32_t>(HttpErrorCode::HTTP_ERROR_CODE_BASE));
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        return false;
+    }
+    // Cleartext traffic check, aligning with NAPI HttpExec::ExecRequestCheck
+    // (violation reports 2300997).
+    if (!CommonUtils::IsCleartextPermitted(context->options.GetUrl(), "http://")) {
+        NETSTACK_LOGE("Cleartext traffic not permitted");
+        context->SetErrorCode(static_cast<int32_t>(HttpErrorCode::HTTP_CLEARTEXT_NOT_PERMITTED) -
+                              static_cast<int32_t>(HttpErrorCode::HTTP_ERROR_CODE_BASE));
+        errorCode = context->GetErrorCode();
+        errorMessage = context->GetErrorMessage();
+        return false;
+    }
+    return true;
+}
+
 RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *ops, bool isInStream,
     const std::function<void(CHttpResponse)> &respCallback, int32_t &errorCode, std::string &errorMessage)
 {
@@ -620,6 +663,12 @@ RequestContext* HttpRequestProxy::Request(std::string url, CHttpRequestOptions *
     if (!context->IsParseOK()) {
         errorCode = context->GetErrorCode();
         errorMessage = context->GetErrorMessage();
+        delete context;
+        return nullptr;
+    }
+    // security policy gate: atomic-service domain whitelist (2300998) + cleartext
+    // traffic restriction (2300997), same order as NAPI HttpExec::ExecRequestCheck
+    if (!ExecRequestCheck(context, errorCode, errorMessage)) {
         delete context;
         return nullptr;
     }
