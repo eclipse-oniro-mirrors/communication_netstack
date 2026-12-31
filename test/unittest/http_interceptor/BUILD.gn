@@ -64,7 +64,33 @@ ohos_unittest("http_interceptor_unittest") {
   subsystem_name = "communication"
 }
 
+ohos_unittest("http_interceptor_singleton_unittest") {
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    debug = false
+  }
+
+  branch_protector_ret = "pac_ret"
+
+  module_out_path = "netstack/netstack/http_interceptor_singleton_unittest"
+
+  include_dirs = [ "$NETSTACK_DIR/interfaces/innerkits/http_interceptor/include" ]
+
+  deps = [ "$NETSTACK_DIR/interfaces/innerkits/http_interceptor:http_interceptor_snapshot" ]
+
+  external_deps = [ "curl:curl_shared" ]
+
+  sources = [ "HttpInterceptorSingletonTest.cpp" ]
+
+  part_name = "netstack"
+  subsystem_name = "communication"
+}
+
 group("unittest") {
   testonly = true
-  deps = [ ":http_interceptor_unittest" ]
+  deps = [
+    ":http_interceptor_singleton_unittest",
+    ":http_interceptor_unittest",
+  ]
 }

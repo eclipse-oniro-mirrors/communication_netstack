@@ -14,6 +14,7 @@
 {
   global:
     *HttpInterceptorSnapshotStore*;
+    *GetSharedHttpInterceptorMgrInstance*;
   local:
     *;
 };
