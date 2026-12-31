@@ -65,7 +65,7 @@ ohos_rust_shared_library("http_ani") {
 
 generate_static_abc("http") {
   base_url = "./ets"
-  files = [ "ets/@ohos.net.http.ets" ]
+  files = [ "ets/@ohos.net.http.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/http.abc"
 }

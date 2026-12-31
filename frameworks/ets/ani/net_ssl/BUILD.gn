@@ -104,7 +104,7 @@ ohos_rust_shared_library("network_security_ani") {
 
 generate_static_abc("network_security") {
   base_url = "./ets"
-  files = [ "ets/@ohos.net.networkSecurity.d.ets" ]
+  files = [ "ets/@ohos.net.networkSecurity.d.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/network_security.abc"
 }

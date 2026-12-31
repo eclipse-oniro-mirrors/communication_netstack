@@ -107,7 +107,7 @@ ohos_rust_shared_library("websocket_ani") {
 
 generate_static_abc("websocket") {
   base_url = "./ets"
-  files = [ "ets/@ohos.net.webSocket.ets" ]
+  files = [ "ets/@ohos.net.webSocket.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/websocket.abc"
 }
